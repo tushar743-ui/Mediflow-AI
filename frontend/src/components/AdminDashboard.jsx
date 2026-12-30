@@ -66,7 +66,7 @@ function AdminDashboard({ apiBaseUrl }) {
   };
 
   const loadOrders = async () => {
-    const response = await axios.get(`${apiBaseUrl}/api/orders`);
+    const response = await axios.get(`${apiBaseUrl}/api/admin/orders`, getAdminHeaders());
     setOrders(response.data);
   };
 

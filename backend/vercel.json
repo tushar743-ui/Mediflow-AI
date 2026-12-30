@@ -1,5 +1,6 @@
 {
   "version": 2,
+  "crons": [{ "path": "/api/cron/refills", "schedule": "0 9 * * *" }],
   "builds": [
     {
       "src": "server.js",

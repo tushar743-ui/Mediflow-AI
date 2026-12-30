@@ -1,4 +1,34 @@
+# Local configuration and credentials
 .env
+.env.*
+!.env.example
+*.key
+*.pem
+*.p12
+*.pfx
+
+# Installed dependencies and generated output
+node_modules/
+frontend/dist/
+coverage/
+*.log
+.vercel/
+
+# Prescription uploads and private order-history exports
+/backend/uploads/
+/database/Consumer Order History*.xlsx
+/database/products-export.xlsx
+
+# Local run notes and browser test artifacts
+/QA_REPORT.md
+/why.md
+playwright-report/
+test-results/
+playwright/.auth/
+
+# Operating-system metadata
+.DS_Store
+Thumbs.db
 
 # docker files
 .dockerignore

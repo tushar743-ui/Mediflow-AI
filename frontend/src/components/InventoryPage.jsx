@@ -2,10 +2,10 @@ import React, { useEffect, useMemo, useState } from "react";
 import axios from "axios";
 import "./InventoryPage.css";
 
-const PLACEHOLDER_IMG = "/placeholder-product.png";
+const PLACEHOLDER_IMG = "/jg.png";
 
 // Optional: add a 2nd placeholder if you have one
-const FALLBACK_IMG = "/placeholder-product.png";
+const FALLBACK_IMG = "/jg.png";
 
 function formatPrice(value) {
   if (value === null || value === undefined || value === "") return "-";
@@ -57,6 +57,7 @@ export default function InventoryPage({ apiBaseUrl }) {
 
   const [items, setItems] = useState([]);
   const [loading, setLoading] = useState(true);
+  const [expandedId, setExpandedId] = useState(null);
   const [q, setQ] = useState("");
   const [rxFilter, setRxFilter] = useState("all"); // all | rx | otc
   const [sortBy, setSortBy] = useState("name"); // name | priceLow | priceHigh
@@ -77,25 +78,38 @@ export default function InventoryPage({ apiBaseUrl }) {
     load();
   }, [BASE]);
 
+  const term = q.trim().toLowerCase();
+  const searchable = useMemo(() => items.map(item => ({
+    item, fields: [item.medicine_name, item.generic_name, item.description_de, item.pzn]
+      .map(value => String(value ?? '').toLowerCase()),
+  })), [items]);
+  const direct = useMemo(() => term
+    ? searchable.filter(entry => entry.fields.some(field => field.includes(term))).map(entry => entry.item)
+    : items, [items, searchable, term]);
+  const needsLookup = !loading && !direct.length && term.length >= 3 && term.length <= 200;
+  const [lookup, setLookup] = useState(null);
+  useEffect(() => {
+    if (!needsLookup) return;
+    const controller = new AbortController();
+    const timer = setTimeout(async () => {
+      try {
+        const { data } = await axios.get(BASE + '/api/medicines/search', {
+          params: { q: term }, signal: controller.signal,
+        });
+        if (!controller.signal.aborted) setLookup({ term, ids: data });
+      } catch {
+        if (!controller.signal.aborted) setLookup({ term, ids: [] });
+      }
+    }, 120);
+    return () => { clearTimeout(timer); controller.abort(); };
+  }, [BASE, needsLookup, term]);
+
   const filtered = useMemo(() => {
-    const query = q.trim().toLowerCase();
-    let list = items;
-
-    if (query) {
-      list = list.filter((m) => {
-        const name = (m.medicine_name || "").toLowerCase();
-        const gen = (m.generic_name || "").toLowerCase();
-        const de = (m.description_de || "").toLowerCase();
-        const pzn = (m.pzn || "").toLowerCase();
-        return (
-          name.includes(query) ||
-          gen.includes(query) ||
-          de.includes(query) ||
-          pzn.includes(query)
-        );
-      });
+    let list = direct;
+    if (needsLookup && lookup?.term === term) {
+      const byId = new Map(items.map(item => [item.id, item]));
+      list = lookup.ids.map(id => byId.get(id)).filter(Boolean);
     }
-
     if (rxFilter === "rx") {
       list = list.filter((m) => m.prescription_required === true);
     } else if (rxFilter === "otc") {
@@ -112,14 +126,14 @@ export default function InventoryPage({ apiBaseUrl }) {
       list = [...list].sort((a, b) => getPrice(a) - getPrice(b));
     } else if (sortBy === "priceHigh") {
       list = [...list].sort((a, b) => getPrice(b) - getPrice(a));
-    } else {
+    } else if (!needsLookup) {
       list = [...list].sort((a, b) =>
         String(a.medicine_name || "").localeCompare(String(b.medicine_name || ""))
       );
     }
 
     return list;
-  }, [items, q, rxFilter, sortBy]);
+  }, [direct, items, lookup, needsLookup, term, rxFilter, sortBy]);
 
   return (
     <div className="inv-page">
@@ -164,8 +178,8 @@ export default function InventoryPage({ apiBaseUrl }) {
           </div>
         </div>
 
-        {loading ? (
-          <div className="inv-loading">Loading products…</div>
+        {(loading || (needsLookup && lookup?.term !== term)) ? (
+          <div className="inv-loading">Finding products…</div>
         ) : filtered.length === 0 ? (
           <div className="inv-empty">No products found. Try a different search.</div>
         ) : (
@@ -200,8 +214,7 @@ export default function InventoryPage({ apiBaseUrl }) {
                           tried: candidates,
                         });
 
-                        img.onerror = null;
-                        img.src = FALLBACK_IMG;
+                        if (img.getAttribute("src") !== FALLBACK_IMG) img.src = FALLBACK_IMG;
                       }}
                       data-idx="0"
                     />
@@ -232,12 +245,20 @@ export default function InventoryPage({ apiBaseUrl }) {
 
                       <button
                         className="inv-btn"
-                        onClick={() => alert(`Selected: ${m.medicine_name}`)}
+                        aria-expanded={expandedId === m.id}
+                        onClick={() => setExpandedId(expandedId === m.id ? null : m.id)}
                       >
-                        View
+                        {expandedId === m.id ? 'Close' : 'View'}
                       </button>
                     </div>
 
+                    {expandedId === m.id && (
+                      <div className="inv-note">
+                        {m.generic_name && <div>{m.generic_name}</div>}
+                        <div>{m.stock_quantity} {m.unit_type} in stock</div>
+                        {m.manufacturer && <div>{m.manufacturer}</div>}
+                      </div>
+                    )}
                     {m.prescription_required && (
                       <div className="inv-note">Prescription required to purchase.</div>
                     )}

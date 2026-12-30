@@ -1,4 +1,6 @@
 import express from 'express';
+import { buildCatalogIndex, catalogMatches } from './services/catalogMatch.js';
+import { requireCustomer } from './config/customer-auth.js';
 import cors from 'cors';
 import dotenv from 'dotenv';
 import { v4 as uuidv4 } from 'uuid';
@@ -10,7 +12,7 @@ import { PrescriptionParser } from './services/PrescriptionParser.js';
 import fs from 'fs/promises';
 import Stripe from 'stripe';
 // Import database
-import pool, { query } from './config/database.js';
+import pool, { query, withTransaction } from './config/database.js';
 
 // Import agents
 import AgentOrchestrator from './agents/AgentOrchestrator.js';
@@ -49,20 +51,20 @@ const upload = multer({
     fileSize: 10 * 1024 * 1024 // 10MB limit
   },
   fileFilter: (req, file, cb) => {
-    const allowedTypes = /jpeg|jpg|png|pdf|heic|heif/;
-    const extname = allowedTypes.test(path.extname(file.originalname).toLowerCase());
-    const mimetype = allowedTypes.test(file.mimetype);
+    const extname = /^\.(jpe?g|png|pdf|heic|heif)$/i.test(path.extname(file.originalname));
+    const mimetype = /^(image\/(jpe?g|png|heic|heif)|application\/pdf)$/i.test(file.mimetype);
     
     if (extname && mimetype) {
       return cb(null, true);
     } else {
-      cb(new Error('Only images (JPEG, PNG, HEIC) and PDF files are allowed'));
+      cb(Object.assign(new Error('Select a supported image or PDF'), { status: 415 }));
     }
   }
 });
 
 // Middleware
 app.use(cors());
+app.use('/api/stripe/webhook', express.raw({ type: 'application/json' }));
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
@@ -85,14 +87,9 @@ app.use((req, res, next) => {
  */
 const checkAdminPassword = (req, res, next) => {
   const providedPassword = req.headers['x-admin-password'];
-  const correctPassword = process.env.ADMIN_SECRET || 'admin123';
+  const correctPassword = process.env.ADMIN_SECRET;
   
-  console.log('🔐 Admin auth check:');
-  console.log('  Provided:', providedPassword || '(none)');
-  console.log('  Expected:', correctPassword);
-  console.log('  Match:', providedPassword === correctPassword);
-  
-  if (providedPassword === correctPassword) {
+  if (correctPassword && providedPassword === correctPassword) {
     next(); // Password correct, proceed
   } else {
     console.log('❌ Unauthorized admin access attempt');
@@ -111,45 +108,67 @@ app.use((req, res, next) => {
 // HELPER FUNCTIONS
 // ============================================================================
 
-/**
- * Resolve consumerId from either a direct ID or customer_email
- */
-async function resolveConsumerId({ consumerId, customer_email }) {
-  if (consumerId) {
-    const result = await query('SELECT id FROM consumers WHERE id = $1', [consumerId]);
-    return result.rows[0]?.id ?? null;
-  }
-  if (customer_email) {
-    const result = await query('SELECT id FROM consumers WHERE email = $1', [customer_email]);
-    return result.rows[0]?.id ?? null;
-  }
-  return null;
+async function requireOwnedSession(req, res, next) {
+  try {
+    const session = req.params.sessionId || req.body.sessionId;
+    if (!session) return res.sendStatus(400);
+    const result = await query('SELECT 1 FROM conversation_sessions WHERE session_id = $1 AND consumer_id = $2', [session, req.customer.id]);
+    if (!result.rowCount) return res.sendStatus(404);
+    next();
+  } catch (error) { next(error); }
+}
+
+async function requireOwnedOrder(req, res, next) {
+  try {
+    const id = req.params.orderId || req.body.orderId;
+    if (!Number.isSafeInteger(Number(id)) || Number(id) < 1) return res.sendStatus(400);
+    const result = await query('SELECT 1 FROM orders WHERE id = $1 AND consumer_id = $2', [id, req.customer.id]);
+    if (!result.rowCount) return res.sendStatus(404);
+    next();
+  } catch (error) { next(error); }
 }
 
 /**
  * Resolve medicine ID from a medicine name (case-insensitive fuzzy match)
  */
-async function resolveMedicineId(name) {
-  if (!name) return null;
-
-  // Try exact match first
-  const exact = await query(
-    'SELECT id FROM medicines WHERE LOWER(medicine_name) = LOWER($1)',
+async function resolveMedicineId(name, execute, dosage) {
+  if (typeof name !== 'string' || !name.trim()) return null;
+  const { rows } = await execute(
+    'SELECT id, medicine_name FROM medicines WHERE strpos(LOWER(medicine_name), LOWER($1)) > 0',
     [name.trim()]
   );
-  if (exact.rows.length > 0) return exact.rows[0].id;
-
-  // Try partial match (medicine name contains the search term)
-  const partial = await query(
-    'SELECT id FROM medicines WHERE LOWER(medicine_name) LIKE LOWER($1) LIMIT 1',
-    [`%${name.trim()}%`]
-  );
-  return partial.rows[0]?.id ?? null;
+  const strength = value => String(value || '').toLowerCase().match(/\b\d+(?:\.\d+)?\s*(?:mcg|mg|ml|g)\b/g)
+    ?.map(part => part.replace(/\s/g, '')).join('/');
+  const prescribed = strength(dosage);
+  const candidates = rows.filter(row => {
+    const catalog = strength(row.medicine_name);
+    return !prescribed || !catalog || catalog === prescribed;
+  });
+  const exact = candidates.filter(row => row.medicine_name.toLowerCase() === name.trim().toLowerCase());
+  const matches = exact.length ? exact : candidates;
+  return matches.length === 1 ? matches[0].id : null;
 }
 
 // ============================================================================
 // ROUTES
 // ============================================================================
+
+const audioUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 10 * 1024 * 1024 } });
+app.post('/api/voice/transcribe', requireCustomer, audioUpload.single('audio'), async (req, res, next) => {
+  if (!req.file?.size) return res.sendStatus(400);
+  try {
+    const form = new FormData();
+    form.append('model', 'whisper-large-v3-turbo');
+    form.append('file', new Blob([req.file.buffer], { type: req.file.mimetype }), req.file.originalname);
+    const result = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
+      method: 'POST', headers: { Authorization: 'Bearer ' + process.env.GROQ_API_KEY },
+      body: form, signal: AbortSignal.timeout(30000),
+    });
+    if (!result.ok) return res.sendStatus(result.status === 429 ? 429 : 502);
+    const { text } = await result.json();
+    res.json({ text });
+  } catch (error) { next(error); }
+});
 
 /**
  * Root route - API welcome message
@@ -218,29 +237,19 @@ app.get('/api/health', async (req, res) => {
  * Upload and parse prescription (supports PDF and images)
  */
 //  Upload, parse, AND save prescriptions into DB
-app.post('/api/prescription/upload', upload.single('prescription'), async (req, res) => {
+app.post('/api/prescription/upload', requireCustomer, upload.single('prescription'), async (req, res) => {
   console.log(" upload route entered");
-  const autoVerify = (process.env.AUTO_VERIFY_PRESCRIPTIONS ?? 'true').toLowerCase() === 'true';
+  const autoVerify = (process.env.AUTO_VERIFY_PRESCRIPTIONS ?? 'false').toLowerCase() === 'true';
 
   try {
     if (!req.file) return res.status(400).json({ error: 'No file uploaded' });
 
-    const { consumerId, customer_email } = req.body;
-
-    const resolvedConsumerId = await resolveConsumerId({ consumerId, customer_email });
-    if (!resolvedConsumerId) {
-      await fs.unlink(req.file.path).catch(() => {});
-      return res.status(400).json({
-        error: 'consumerId or customer_email required (and must exist)',
-        details: { consumerId, customer_email },
-      });
-    }
+    const resolvedConsumerId = req.customer.id;
 
     console.log('📤 Prescription uploaded:', req.file.originalname, 'for consumer:', resolvedConsumerId);
 
     const parsed = await prescriptionParser.parsePrescription(req.file.path, req.file.mimetype);
 
-    await fs.unlink(req.file.path).catch(() => {});
 
     if (!parsed?.success) {
       return res.status(400).json({
@@ -253,20 +262,19 @@ app.post('/api/prescription/upload', upload.single('prescription'), async (req, 
     const inserted = [];
     const unmatched = [];
 
-    await query('BEGIN');
-    try {
+    await withTransaction(async (execute) => {
       for (const m of medicines) {
         const medName =
           typeof m === 'string' ? m : (m.name || m.medicine || m.medicine_name || '');
 
-        const medicineId = await resolveMedicineId(medName);
+        const medicineId = await resolveMedicineId(medName, execute, m?.dosage);
 
         if (!medicineId) {
           unmatched.push({ name: medName });
           continue;
         }
 
-        const ins = await query(
+        const ins = await execute(
           `
           INSERT INTO prescriptions
             (consumer_id, medicine_id, verified, expiry_date, prescription_date)
@@ -280,11 +288,7 @@ app.post('/api/prescription/upload', upload.single('prescription'), async (req, 
         inserted.push(ins.rows[0]);
       }
 
-      await query('COMMIT');
-    } catch (e) {
-      await query('ROLLBACK');
-      throw e;
-    }
+    });
 
     return res.json({
       success: true,
@@ -300,20 +304,19 @@ app.post('/api/prescription/upload', upload.single('prescription'), async (req, 
         : 'Saved as verified=false (requires verification before refills)',
     });
   } catch (error) {
-  console.error('Error handling prescription upload:', error.stack || error);
-  return res.status(500).json({ 
-    error: error.message,
-    type: error.constructor.name  // Shows "ReferenceError", "TypeError" etc.
-  });
-}
+    console.error('Prescription upload failed:', error.message);
+    return res.status(500).json({ error: 'Prescription could not be saved' });
+  } finally {
+    if (req.file) await fs.unlink(req.file.path).catch(() => {});
+  }
 });
 
 /**
  * Start new conversation session
  */
-app.post('/api/conversation/start', async (req, res) => {
+app.post('/api/conversation/start', requireCustomer, async (req, res) => {
   try {
-    const { consumerId } = req.body;
+    const consumerId = req.customer.id;
     const sessionId = uuidv4();
 
     await query(`
@@ -334,16 +337,22 @@ app.post('/api/conversation/start', async (req, res) => {
 /**
  * Send message in conversation
  */
-app.post('/api/conversation/message', async (req, res) => {
+app.post('/api/conversation/message', requireCustomer, requireOwnedSession, async (req, res) => {
   try {
-    const { sessionId, consumerId, message, customer_email } = req.body;
+    const { sessionId, message } = req.body;
+    const consumerId = req.customer.id;
+    const customer_email = req.customerEmail;
 
-    if (!sessionId || !message) {
+    if (!sessionId || typeof message !== 'string' || !message.trim()) {
       return res.status(400).json({ error: 'sessionId and message are required' });
     }
 
-    console.log('📧 Received customer email:', customer_email);
 
+    const { selectedItems, requestId } = req.body;
+    if (requestId != null && (typeof requestId !== 'string' || requestId.length > 80)) return res.sendStatus(400);
+    if (selectedItems != null && (!Array.isArray(selectedItems) || !selectedItems.length ||
+        selectedItems.some(item => !Number.isInteger(item?.medicineId) || !Number.isInteger(item.quantity) ||
+          item.quantity < 1 || item.quantity > 60))) return res.sendStatus(400);
     // Get conversation history
     const history = await orchestrator.getConversationHistory(sessionId);
 
@@ -353,24 +362,22 @@ app.post('/api/conversation/message', async (req, res) => {
       sessionId,
       consumerId,
       history,
-      customer_email  // Pass customer email to orchestrator
+      customer_email,
+      { selectedItems, requestId }
     );
 
     res.json(response);
 
   } catch (error) {
     console.error('Error processing message:', error);
-    res.status(500).json({ 
-      error: error.message,
-      message: "I apologize, but I encountered an error. Please try again."
-    });
+    res.sendStatus(503);
   }
 });
 
 /**
  * Get conversation history
  */
-app.get('/api/conversation/:sessionId/history', async (req, res) => {
+app.get('/api/conversation/:sessionId/history', requireCustomer, requireOwnedSession, async (req, res) => {
   try {
     const { sessionId } = req.params;
     const history = await orchestrator.getConversationHistory(sessionId, 50);
@@ -384,9 +391,10 @@ app.get('/api/conversation/:sessionId/history', async (req, res) => {
 /**
  * Get consumer info
  */
-app.get('/api/consumers/:consumerId', async (req, res) => {
+app.get('/api/consumers/:consumerId', requireCustomer, async (req, res) => {
   try {
     const { consumerId } = req.params;
+    if (Number(consumerId) !== req.customer.id) return res.sendStatus(404);
     
     const result = await query(`
       SELECT * FROM consumers WHERE id = $1
@@ -406,12 +414,9 @@ app.get('/api/consumers/:consumerId', async (req, res) => {
 /**
  * Get all consumers
  */
-app.get('/api/consumers', async (req, res) => {
+app.get('/api/consumers', requireCustomer, async (req, res) => {
   try {
-    const result = await query(`
-      SELECT id, name, email, phone FROM consumers ORDER BY name
-    `);
-    res.json(result.rows);
+    res.json(req.customer ? [req.customer] : []);
   } catch (error) {
     console.error('Error getting consumers:', error);
     res.status(500).json({ error: error.message });
@@ -421,29 +426,24 @@ app.get('/api/consumers', async (req, res) => {
 /**
  * Create new consumer (for Clerk authentication)
  */
-app.post('/api/consumers', async (req, res) => {
+app.post('/api/consumers', requireCustomer, async (req, res) => {
   try {
-    const { name, email, phone} = req.body;
+    const { name, phone } = req.body;
+    const email = req.customerEmail;
+    if (req.customer) return res.json(req.customer);
 
     if (!email) {
       return res.status(400).json({ error: 'Email is required' });
-    }
-
-    // Check if consumer already exists with this email
-    const existing = await query('SELECT * FROM consumers WHERE email = $1', [email]);
-    if (existing.rows.length > 0) {
-      console.log('Consumer already exists:', email);
-      return res.json(existing.rows[0]);
     }
 
     // Create new consumer
     const result = await query(`
       INSERT INTO consumers (name, email, phone)
       VALUES ($1, $2, $3)
+      ON CONFLICT (email) DO UPDATE SET email = EXCLUDED.email
       RETURNING *
     `, [name, email, phone]);
 
-    console.log('Created new consumer:', result.rows[0]);
     res.json(result.rows[0]);
   } catch (error) {
     console.error('Error creating consumer:', error);
@@ -454,9 +454,10 @@ app.post('/api/consumers', async (req, res) => {
 /**
  * Get pending proactive alerts for consumer
  */
-app.get('/api/consumers/:consumerId/alerts', async (req, res) => {
+app.get('/api/consumers/:consumerId/alerts', requireCustomer, async (req, res) => {
   try {
     const { consumerId } = req.params;
+    if (Number(consumerId) !== req.customer.id) return res.sendStatus(404);
     const alerts = await predictiveAgent.getPendingAlertsForConsumer(consumerId);
     res.json({ alerts });
   } catch (error) {
@@ -468,11 +469,35 @@ app.get('/api/consumers/:consumerId/alerts', async (req, res) => {
 /**
  * Get all medicines
  */
+// Only the spelling index is cached. Ordering and availability use current stock.
+let nameIndex, indexRead, indexedAt = 0;
+function indexCatalog(rows) {
+  nameIndex = buildCatalogIndex(rows.map(({ id, medicine_name, generic_name, unit_type, pzn }) =>
+    ({ id, medicine_name, generic_name, unit_type, pzn })));
+  indexedAt = Date.now();
+  return nameIndex;
+}
+
+app.get('/api/medicines/search', async (req, res, next) => {
+  const term = req.query.q;
+  if (typeof term !== 'string' || !term.trim() || term.length > 200) return res.json([]);
+  try {
+    if (!nameIndex || Date.now() - indexedAt > 30000) {
+      indexRead ??= query('SELECT * FROM medicines ORDER BY medicine_name, id')
+        .then(result => indexCatalog(result.rows)).finally(() => { indexRead = null; });
+      await indexRead;
+    }
+    const { matches, suggestions } = catalogMatches(term, nameIndex);
+    res.json((matches.length ? matches : suggestions).map(row => row.id));
+  } catch (error) { next(error); }
+});
+
 app.get('/api/medicines', async (req, res) => {
   try {
     const result = await query(`
       SELECT * FROM medicines ORDER BY medicine_name
     `);
+    indexCatalog(result.rows);
     res.json(result.rows);
   } catch (error) {
     console.error('Error getting medicines:', error);
@@ -505,9 +530,10 @@ app.get('/api/medicines/:medicineId', async (req, res) => {
 /**
  * Get all orders
  */
-app.get('/api/orders', async (req, res) => {
+async function listOrders(req, res) {
   try {
-    const { consumerId, status } = req.query;
+    const consumerId = req.customer?.id || req.query.consumerId;
+    const { status } = req.query;
     
     let queryText = `
       SELECT o.*, c.name as consumer_name
@@ -535,12 +561,14 @@ app.get('/api/orders', async (req, res) => {
     console.error('Error getting orders:', error);
     res.status(500).json({ error: error.message });
   }
-});
+}
+app.get('/api/orders', requireCustomer, listOrders);
+app.get('/api/admin/orders', checkAdminPassword, listOrders);
 
 /**
  * Get order details with items
  */
-app.get('/api/orders/:orderId', async (req, res) => {
+app.get('/api/orders/:orderId', requireCustomer, requireOwnedOrder, async (req, res) => {
   try {
     const { orderId } = req.params;
     
@@ -580,66 +608,55 @@ app.get('/api/orders/:orderId', async (req, res) => {
 /**
  * Create Stripe Payment Intent
  */
-app.post('/api/stripe/create-payment-intent', async (req, res) => {
+app.post('/api/stripe/create-payment-intent', requireCustomer, requireOwnedOrder, async (req, res) => {
   try {
-    const { orderId, amount } = req.body;
-
-    if (!orderId || !amount) {
-      return res.status(400).json({ error: 'orderId and amount are required' });
-    }
-
-    console.log(`💳 Creating payment intent for order ${orderId}, amount: $${amount / 100}`);
-
-    // Create payment intent
-    const paymentIntent = await stripe.paymentIntents.create({
-      amount: amount, // Amount in cents
-      currency: 'usd',
-      metadata: {
-        orderId: orderId.toString(),
-      },
-      automatic_payment_methods: {
-        enabled: true,
-      },
+    const { orderId } = req.body;
+    if (!orderId) return res.status(400).json({ error: 'orderId is required' });
+    const paymentIntent = await withTransaction(async (execute) => {
+      const { rows: [order] } = await execute('SELECT * FROM orders WHERE id = $1 FOR UPDATE', [orderId]);
+      if (!order) throw Object.assign(new Error('Order not found'), { status: 404 });
+      if (!['pending', 'pending_payment'].includes(order.status) || order.payment_status === 'paid') {
+        throw Object.assign(new Error('Order is no longer awaiting payment'), { status: 409 });
+      }
+      if (order.stripe_payment_intent_id) {
+        const existing = await stripe.paymentIntents.retrieve(order.stripe_payment_intent_id);
+        if (existing.status !== 'canceled') return existing;
+      }
+      const intent = await stripe.paymentIntents.create({
+        amount: Math.round(Number(order.total_amount) * 100),
+        currency: 'usd',
+        metadata: { orderId: String(orderId) },
+        automatic_payment_methods: { enabled: true },
+      }, { idempotencyKey: `order-${orderId}-${order.created_at.getTime()}-${order.stripe_payment_intent_id || 'first'}` });
+      await execute('UPDATE orders SET stripe_payment_intent_id = $1 WHERE id = $2', [intent.id, orderId]);
+      return intent;
     });
-
-    // Update order with payment intent ID
-    await query(`
-      UPDATE orders 
-      SET stripe_payment_intent_id = $1
-      WHERE id = $2
-    `, [paymentIntent.id, orderId]);
-
-    console.log(` Payment intent created: ${paymentIntent.id}`);
-
     res.json({
       clientSecret: paymentIntent.client_secret,
       paymentIntentId: paymentIntent.id,
+      status: paymentIntent.status,
     });
 
   } catch (error) {
     console.error('Error creating payment intent:', error);
-    res.status(500).json({ error: error.message });
+    res.status(error.status || 500).json({ error: error.message });
   }
 });
 
 /**
  * Stripe Webhook Handler
  */
-app.post('/api/stripe/webhook', express.raw({ type: 'application/json' }), async (req, res) => {
+app.post('/api/stripe/webhook', async (req, res) => {
   const sig = req.headers['stripe-signature'];
   const webhookSecret = process.env.STRIPE_WEBHOOK_SECRET;
+  if (!webhookSecret) {
+    return res.status(503).send('Stripe webhook signing secret is missing');
+  }
 
   let event;
 
   try {
-    // Verify webhook signature (only if webhook secret is configured)
-    if (webhookSecret) {
-      event = stripe.webhooks.constructEvent(req.body, sig, webhookSecret);
-    } else {
-      // For testing without webhook secret
-      event = JSON.parse(req.body.toString());
-      console.log('⚠️ Webhook secret not configured, skipping signature verification');
-    }
+    event = stripe.webhooks.constructEvent(req.body, sig, webhookSecret);
   } catch (err) {
     console.error('⚠️ Webhook signature verification failed:', err.message);
     return res.status(400).send(`Webhook Error: ${err.message}`);
@@ -652,17 +669,19 @@ app.post('/api/stripe/webhook', express.raw({ type: 'application/json' }), async
     switch (event.type) {
       case 'payment_intent.succeeded':
         const paymentIntent = event.data.object;
-        const orderId = paymentIntent.metadata.orderId;
+        const orderId = paymentIntent.metadata?.orderId;
+        if (!orderId) break;
 
         console.log(` Payment succeeded for order ${orderId}`);
 
         // Confirm order after payment
-        await orchestrator.confirmOrderAfterPayment(orderId, paymentIntent.id);
+        await orchestrator.confirmOrderAfterPayment(orderId, paymentIntent);
         break;
 
       case 'payment_intent.payment_failed':
         const failedPayment = event.data.object;
-        const failedOrderId = failedPayment.metadata.orderId;
+        const failedOrderId = failedPayment.metadata?.orderId;
+        if (!failedOrderId) break;
 
         console.log(`❌ Payment failed for order ${failedOrderId}`);
 
@@ -670,8 +689,8 @@ app.post('/api/stripe/webhook', express.raw({ type: 'application/json' }), async
         await query(`
           UPDATE orders 
           SET payment_status = 'failed'
-          WHERE id = $1
-        `, [failedOrderId]);
+          WHERE id = $1 AND stripe_payment_intent_id = $2 AND status IN ('pending','pending_payment')
+        `, [failedOrderId, failedPayment.id]);
         break;
 
       default:
@@ -681,21 +700,24 @@ app.post('/api/stripe/webhook', express.raw({ type: 'application/json' }), async
     res.json({ received: true });
   } catch (error) {
     console.error('Error processing webhook:', error);
-    res.status(500).json({ error: error.message });
+    res.status(error.status || 500).json({ error: error.message });
   }
 });
 
 /**
  * Cancel Order
  */
-app.post('/api/orders/:orderId/cancel', async (req, res) => {
+app.post('/api/orders/:orderId/cancel', requireCustomer, requireOwnedOrder, async (req, res) => {
   try {
     const { orderId } = req.params;
 
     console.log(`❌ Cancelling order ${orderId}`);
 
     // Call orchestrator to cancel order and restore inventory
-    await orchestrator.cancelOrder(orderId);
+    await orchestrator.cancelOrder(orderId, async (id) => {
+      const intent = await stripe.paymentIntents.retrieve(id);
+      if (intent.status !== 'canceled') await stripe.paymentIntents.cancel(id, {}, { idempotencyKey: `cancel-${id}` });
+    });
 
     res.json({ 
       success: true,
@@ -704,14 +726,14 @@ app.post('/api/orders/:orderId/cancel', async (req, res) => {
 
   } catch (error) {
     console.error('Error cancelling order:', error);
-    res.status(500).json({ error: error.message });
+    res.status(error.status || 500).json({ error: error.message });
   }
 });
 
 /**
  * Confirm Order After Payment
  */
-app.put('/api/orders/:orderId/confirm', async (req, res) => {
+app.put('/api/orders/:orderId/confirm', requireCustomer, requireOwnedOrder, async (req, res) => {
   try {
     const { orderId } = req.params;
     const { paymentIntentId } = req.body;
@@ -719,7 +741,9 @@ app.put('/api/orders/:orderId/confirm', async (req, res) => {
     console.log(` Confirming order ${orderId} after payment`);
 
     // Call orchestrator to confirm order
-    await orchestrator.confirmOrderAfterPayment(orderId, paymentIntentId);
+    if (!paymentIntentId) return res.status(400).json({ error: 'paymentIntentId is required' });
+    const intent = await stripe.paymentIntents.retrieve(paymentIntentId);
+    await orchestrator.confirmOrderAfterPayment(orderId, intent);
 
     res.json({ 
       success: true,
@@ -728,7 +752,7 @@ app.put('/api/orders/:orderId/confirm', async (req, res) => {
 
   } catch (error) {
     console.error('Error confirming order:', error);
-    res.status(500).json({ error: error.message });
+    res.status(error.status || 500).json({ error: error.message });
   }
 });
 
@@ -819,7 +843,7 @@ app.get('/api/admin/agent-actions', checkAdminPassword, async (req, res) => {
 /**
  * Manually trigger predictive analysis (Admin only)
  */
-app.post('/api/admin/run-predictions', checkAdminPassword, async (req, res) => {
+async function runPredictions(req, res) {
   try {
     console.log('🔮 Manually triggered predictive analysis...');
     const predictions = await predictiveAgent.analyzeAllConsumersForRefills();
@@ -833,7 +857,14 @@ app.post('/api/admin/run-predictions', checkAdminPassword, async (req, res) => {
     console.error('Error running predictions:', error);
     res.status(500).json({ error: error.message });
   }
-});
+}
+
+app.post('/api/admin/run-predictions', checkAdminPassword, runPredictions);
+app.get('/api/cron/refills', (req, res, next) => {
+  const secret = process.env.CRON_SECRET;
+  if (!secret || req.get('authorization') !== 'Bearer ' + secret) return res.sendStatus(401);
+  next();
+}, runPredictions);
 
 // ============================================================================
 // SCHEDULED JOBS
@@ -843,8 +874,9 @@ app.post('/api/admin/run-predictions', checkAdminPassword, async (req, res) => {
  * Schedule predictive refill analysis
  * Runs daily at 9 AM (configurable via env)
  */
-const predictionSchedule = process.env.PREDICTION_SCHEDULE || '0 9 * * *';
-cron.schedule(predictionSchedule, async () => {
+const predictionSchedule = cron.validate(process.env.PREDICTION_SCHEDULE || '') ? process.env.PREDICTION_SCHEDULE : '0 9 * * *';
+const isMain = process.argv[1] && path.resolve(process.argv[1]) === __filename;
+if (isMain && !process.env.VERCEL) cron.schedule(predictionSchedule, async () => {
   console.log('⏰ Running scheduled predictive refill analysis...');
   try {
     await predictiveAgent.analyzeAllConsumersForRefills('scheduled-prediction');
@@ -854,7 +886,7 @@ cron.schedule(predictionSchedule, async () => {
   }
 });
 
-console.log(`📅 Predictive analysis scheduled: ${predictionSchedule}`);
+if (isMain && !process.env.VERCEL) console.log(`Predictive analysis scheduled for ${predictionSchedule}`);
 
 // ============================================================================
 // ERROR HANDLING
@@ -862,7 +894,7 @@ console.log(`📅 Predictive analysis scheduled: ${predictionSchedule}`);
 
 app.use((err, req, res, next) => {
   console.error("🔥 UNHANDLED ERROR:", err);
-  res.status(500).json({ success: false, error: err.message || "Internal Server Error" });
+  res.status(err.code === 'LIMIT_FILE_SIZE' ? 413 : err.status || 500).json({ success: false, error: err.message || "Internal Server Error" });
 });
 
 // ============================================================================
@@ -876,7 +908,7 @@ export default app;
 // ============================================================================
 
 // Only start the server if NOT running on Vercel
-if (!process.env.VERCEL) {
+if (isMain && !process.env.VERCEL) {
   app.listen(PORT, () => {
     console.log(`
 ╔═══════════════════════════════════════════════════════════════╗
@@ -886,7 +918,7 @@ if (!process.env.VERCEL) {
 ║     Status: RUNNING                                           ║
 ║     Port: ${PORT}                                             ║
 ║     Environment: ${process.env.NODE_ENV || 'development'}                              ║
-║     Admin Password: ${process.env.ADMIN_SECRET ? ' SET' : '⚠️  Using default (admin123)'}                     ║
+║     Admin Password: ${process.env.ADMIN_SECRET ? ' SET' : '⚠️  Admin access disabled'}                     ║
 ║                                                               ║
 ║     API Endpoints:                                            ║
 ║     • GET  /                                                  ║

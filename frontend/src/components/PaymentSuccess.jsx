@@ -2,11 +2,11 @@ import React, { useEffect, useState } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import axios from 'axios';
 import './PaymentSuccess.css';
+import { API_BASE_URL as apiBaseUrl } from '../apiBaseUrl';
 
 function PaymentSuccess() {
   const { orderId } = useParams();
   const navigate = useNavigate();
-  const apiBaseUrl = import.meta.env.VITE_API_URL || 'https://mediflow-ai-three.vercel.app';
 
   const [orderDetails, setOrderDetails] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -18,15 +18,19 @@ function PaymentSuccess() {
   const loadOrderDetails = async () => {
     try {
       const response = await axios.get(`${apiBaseUrl}/api/orders/${orderId}`);
+      if (response.data.payment_status !== 'paid') {
+        navigate(response.data.status === 'cancelled' ? '/payment/cancelled' : `/payment/${orderId}`, { replace: true });
+        return;
+      }
       setOrderDetails(response.data);
       setLoading(false);
     } catch (error) {
-      console.error('Error loading order:', error);
+      navigate(`/payment/${orderId}`, { replace: true });
       setLoading(false);
     }
   };
 
-  if (loading) {
+  if (loading || !orderDetails) {
     return (
       <div className="success-page">
         <div className="loading-spinner"></div>
@@ -59,7 +63,7 @@ function PaymentSuccess() {
             <div className="detail-item">
               <span className="icon">📧</span>
               <div className="detail-text">
-                <span className="detail-label">Confirmation sent to</span>
+                <span className="detail-label">Order contact</span>
                 <span className="detail-value">{orderDetails?.email || orderDetails?.consumer_email}</span>
               </div>
             </div>

@@ -86,7 +86,8 @@ export default function GetStarted() {
 
   const goToApp = (e) => {
     e.preventDefault();
-    navigate('/app');
+    if (isSignedIn) navigate('/app');
+    else openSignIn({ forceRedirectUrl: '/app' });
   };
 
   const [scrollY, setScrollY] = useState(0);
@@ -398,8 +399,13 @@ export default function GetStarted() {
         </div>
         <p style={styles.footerTag}>Autonomous Pharmacy Intelligence © {new Date().getFullYear()}</p>
         <div style={styles.footerLinks}>
-          {["Privacy", "Terms", "HIPAA Compliance", "Contact"].map((l) => (
-            <a key={l} href="#" style={styles.footerLink}>{l}</a>
+          {[
+            ['Privacy', import.meta.env.VITE_PRIVACY_URL],
+            ['Terms', import.meta.env.VITE_TERMS_URL],
+            ['HIPAA Compliance', import.meta.env.VITE_COMPLIANCE_URL],
+            ['Contact', import.meta.env.VITE_CONTACT_URL],
+          ].filter(([, url]) => url).map(([label, url]) => (
+            <a key={label} href={url} style={styles.footerLink}>{label}</a>
           ))}
         </div>
       </footer>
@@ -451,7 +457,7 @@ function SafetyText({ goToApp }) {
           <span style={styles.safetyCheck}>✓</span> {f}
         </div>
       ))}
-      <a href="/app" onClick={goToApp} style={{ ...styles.btnPrimary, marginTop: 32, display: "inline-block" }}>View Compliance Docs →</a>
+      <a href={import.meta.env.VITE_COMPLIANCE_URL || "/app"} onClick={import.meta.env.VITE_COMPLIANCE_URL ? undefined : goToApp} style={{ ...styles.btnPrimary, marginTop: 32, display: "inline-block" }}>{import.meta.env.VITE_COMPLIANCE_URL ? "View Compliance Docs" : "Open the pharmacy"} →</a>
     </div>
   );
 }
@@ -511,10 +517,10 @@ function CtaContent({ goToApp }) {
       </p>
       <div style={{ display: "flex", gap: 16, justifyContent: "center", flexWrap: "wrap" }}>
 
-        <a onClick={() =>isSignedIn? navigate('/app'): openSignIn({ forceRedirectUrl: "/app" })} style={{ ...styles.btnPrimary, background: "#fff", color: BLUE, fontWeight: 700, padding: "16px 36px", fontSize: 17 }}>Enter MediFlow AI</a>
+        <a onClick={goToApp} style={{ ...styles.btnPrimary, background: "#fff", color: BLUE, fontWeight: 700, padding: "16px 36px", fontSize: 17 }}>Enter MediFlow AI</a>
 
         
-        <a href="#" style={{ ...styles.btnOutline, borderColor: "rgba(255,255,255,0.4)", color: "#fff", padding: "16px 36px", fontSize: 17 }}>Book a Demo</a>
+        <a href={import.meta.env.VITE_DEMO_URL || "#how-it-works"} style={{ ...styles.btnOutline, borderColor: "rgba(255,255,255,0.4)", color: "#fff", padding: "16px 36px", fontSize: 17 }}>{import.meta.env.VITE_DEMO_URL ? "Book a Demo" : "See How It Works"}</a>
       </div>
       <p style={{ color: "#93c5fd", marginTop: 24, fontSize: 14 }}>No credit card required · HIPAA compliant from day one</p>
     </div>

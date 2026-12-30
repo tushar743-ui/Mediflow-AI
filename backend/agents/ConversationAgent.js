@@ -1,6 +1,5 @@
 import { AgentTracer } from '../config/langfuse.js';
-import { query } from '../config/database.js';
-import { ChatGroq } from "@langchain/groq";
+import { createChatModel } from '../config/chat-model.js';
 
 /**
  * Conversation Agent - Front-Facing AI
@@ -9,11 +8,7 @@ import { ChatGroq } from "@langchain/groq";
  */
 export class ConversationAgent {
   constructor() {
-    this.model = new ChatGroq({
-      model: 'qwen/qwen3.8-27b',
-      temperature: 0.3,
-      apiKey: process.env.GROQ_API_KEY, // Free at console.groq.com
-    });
+    this.model = createChatModel(0.3);
   }
 
   /**
@@ -96,6 +91,7 @@ IMPORTANT:
   * "I need Aspirin and Paracetamol" → 2 medicines
   * "Order Metformin 30 tablets and Amlodipine 60 tablets" → 2 medicines
   * "Refill my BP meds and diabetes medication" → 2 medicines (but need clarification on names)
+- Keep each requested medicine name, spelling, strength and form as the user said it. The inventory lookup handles spelling corrections.
 - Do NOT assume a quantity.
 - If quantity isn’t explicitly mentioned:
   * set "quantity": null
@@ -158,143 +154,6 @@ IMPORTANT:
       };
     }
   }
-
-  /**
-   * Fuzzy match medicine names from user input
-   */
-/**
- * Fuzzy match medicine names from user input
- */
-async fuzzyMatchMedicine(medicineName, sessionId) {
-  const tracer = new AgentTracer(sessionId, 'conversation');
-  tracer.startTrace('fuzzy_match_medicine');
-
-  try {
-    // Get all medicines from database
-    const result = await query(
-      'SELECT * FROM medicines ORDER BY medicine_name'
-    );
-
-    const medicines = result.rows;
-    
-    if (medicines.length === 0) {
-      console.log('No medicines in database');
-      await tracer.end({ matched: null });
-      return null;
-    }
-    
-    // Use LLM to find best match
-    const systemPrompt = `You are a medicine name matcher. Given a user's input and a list of available medicines, find the best match.
-
-Consider:
-- User might say just the base name (e.g., "Paracetamol" when database has "Paracetamol 500mg")
-- Common misspellings (e.g., "Paracetemol" → "Paracetamol")
-- Generic vs brand names
-- Partial matches
-- Common abbreviations (e.g., "BP meds" = blood pressure medications)
-
-CRITICAL: Return ONLY valid JSON with the EXACT medicine_name from the list:
-{
-  "matched_medicine": "exact name from list",
-  "confidence": 0.95
-}
-
-If no match found:
-{
-  "matched_medicine": null,
-  "confidence": 0
-}`;
-
-    const prompt = `User mentioned: "${medicineName}"
-
-Available medicines (select the EXACT name from this list):
-${medicines.slice(0, 50).map(m => `- ${m.medicine_name}`).join('\n')}
-
-Return ONLY the JSON object with the EXACT matched name:`;
-
-    const response = await this.model.invoke([
-      { role: 'system', content: systemPrompt },
-      { role: 'user', content: prompt }
-    ]);
-
-    // Clean up response
-    let jsonText = response.content.trim();
-    
-    // Remove markdown code blocks
-    jsonText = jsonText.replace(/```json\n?/g, '').replace(/```\n?/g, '');
-    
-    // Extract JSON from text
-    const jsonMatch = jsonText.match(/\{[\s\S]*?\}/);
-    
-    if (!jsonMatch) {
-      console.error('No JSON found in LLM response');
-      throw new Error('Invalid response format from LLM');
-    }
-
-    const match = JSON.parse(jsonMatch[0]);
-
-    console.log('🔍 LLM Match Result:', match);
-
-    // If we found a match, get full medicine details from database
-    if (match.matched_medicine && match.confidence > 0.5) {
-      // Find the medicine in our list by exact name match
-      const foundMedicine = medicines.find(m => 
-        m.medicine_name.toLowerCase() === match.matched_medicine.toLowerCase()
-      );
-
-      if (foundMedicine) {
-        tracer.logDecision(
-          `Matched: ${foundMedicine.medicine_name}`,
-          `Confidence: ${match.confidence}`,
-          foundMedicine
-        );
-
-        await tracer.end(foundMedicine);
-        return foundMedicine;
-      } else {
-        console.log('LLM returned medicine not in database:', match.matched_medicine);
-      }
-    }
-
-    // Fallback: Try direct database search with ILIKE
-    console.log('Trying fallback database search...');
-    const fallbackResult = await query(
-      'SELECT * FROM medicines WHERE medicine_name ILIKE $1 OR generic_name ILIKE $1 LIMIT 1',
-      [`%${medicineName}%`]
-    );
-    
-    if (fallbackResult.rows.length > 0) {
-      console.log(' Fallback found:', fallbackResult.rows[0].medicine_name);
-      await tracer.end(fallbackResult.rows[0]);
-      return fallbackResult.rows[0];
-    }
-
-    console.log('❌ No match found for:', medicineName);
-    await tracer.end({ matched: null });
-    return null;
-
-  } catch (error) {
-    console.error('Error in fuzzy matching:', error);
-    await tracer.end({ error: error.message }, { status: 'error' });
-    
-    // Final fallback: Direct database search
-    try {
-      const result = await query(
-        'SELECT * FROM medicines WHERE medicine_name ILIKE $1 OR generic_name ILIKE $1 LIMIT 1',
-        [`%${medicineName}%`]
-      );
-      
-      if (result.rows.length > 0) {
-        console.log(' Emergency fallback found:', result.rows[0].medicine_name);
-        return result.rows[0];
-      }
-    } catch (dbError) {
-      console.error('Database fallback error:', dbError);
-    }
-    
-    return null;
-  }
-}
 
   /**
    * Generate conversational response

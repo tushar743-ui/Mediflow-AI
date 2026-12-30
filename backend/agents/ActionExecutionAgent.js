@@ -1,5 +1,5 @@
 import { AgentTracer } from '../config/langfuse.js';
-import { query } from '../config/database.js';
+import { query, withTransaction } from '../config/database.js';
 import axios from 'axios';
 
 /**
@@ -13,8 +13,6 @@ export class ActionExecutionAgent {
     this.notificationUrl = process.env.NOTIFICATION_WEBHOOK_URL;
     // DEBUG LOGS
     console.log('🔧 ActionExecutionAgent initialized');
-    console.log('📦 Fulfillment webhook URL:', this.webhookUrl);
-    console.log('📧 Notification webhook URL:', this.notificationUrl);
     console.log('📦 Is fulfillment URL set?', !!this.webhookUrl);
     console.log('📧 Is notification URL set?', !!this.notificationUrl);
   }
@@ -27,55 +25,68 @@ export class ActionExecutionAgent {
     const tracer = new AgentTracer(sessionId, 'action_execution');
     const trace = tracer.startTrace('create_order');
 
-    const client = await query('BEGIN');
-
     try {
-      // Create order record with payment status
-      const orderResult = await query(`
-        INSERT INTO orders 
-        (consumer_id, status, payment_status, total_amount, prescription_url)
-        VALUES ($1, $2, $3, $4, $5)
-        RETURNING *
-      `, [
-        orderData.consumerId,
-        orderData.status || 'pending_payment',  // NEW: Default to pending_payment
-        'pending',  // NEW: Payment status
-        orderData.totalAmount || 0,
-        orderData.prescriptionUrl || null
-      ]);
-
-      const order = orderResult.rows[0];
-
-      tracer.logToolCall(
-        'database_insert',
-        { table: 'orders', consumerId: orderData.consumerId },
-        { orderId: order.id, status: order.status, paymentStatus: order.payment_status }
-      );
-
-      // Create order items
-      const orderItems = [];
-      for (const item of orderData.items) {
-        const itemResult = await query(`
-          INSERT INTO order_items 
-          (order_id, medicine_id, quantity, dosage_frequency, unit_price, subtotal)
-          VALUES ($1, $2, $3, $4, $5, $6)
+      const result = await withTransaction(async (execute) => {
+        const requestId = orderData.requestId;
+        if (requestId) {
+          await execute('SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))', [sessionId, requestId]);
+          const previous = await execute(`SELECT output_data FROM agent_actions WHERE session_id = $1
+            AND action_type = 'order_reserved' AND input_data->>'requestId' = $2 LIMIT 1`, [sessionId, requestId]);
+          if (previous.rowCount) return previous.rows[0].output_data;
+        }
+        // Create order record with payment status
+        const orderResult = await execute(`
+          INSERT INTO orders
+          (consumer_id, status, payment_status, total_amount, prescription_url)
+          VALUES ($1, $2, $3, $4, $5)
           RETURNING *
         `, [
-          order.id,
-          item.medicineId,
-          item.quantity,
-          item.dosageFrequency,
-          item.unitPrice,
-          item.quantity * item.unitPrice
+          orderData.consumerId,
+          orderData.status || 'pending_payment',  // NEW: Default to pending_payment
+          'pending',  // NEW: Payment status
+          orderData.totalAmount || 0,
+          orderData.prescriptionUrl || null
         ]);
 
-        orderItems.push(itemResult.rows[0]);
+        const order = orderResult.rows[0];
 
-        // Update inventory
-        await this.updateInventory(item.medicineId, -item.quantity, sessionId, tracer);
-      }
+        tracer.logToolCall(
+          'database_insert',
+          { table: 'orders', consumerId: orderData.consumerId },
+          { orderId: order.id, status: order.status, paymentStatus: order.payment_status }
+        );
 
-      await query('COMMIT');
+        // Create order items
+        const orderItems = [];
+        for (const item of orderData.items) {
+          const itemResult = await execute(`
+            INSERT INTO order_items
+            (order_id, medicine_id, quantity, dosage_frequency, unit_price, subtotal)
+            VALUES ($1, $2, $3, $4, $5, $6)
+            RETURNING *
+          `, [
+            order.id,
+            item.medicineId,
+            item.quantity,
+            item.dosageFrequency,
+            item.unitPrice,
+            item.quantity * item.unitPrice
+          ]);
+
+          orderItems.push(itemResult.rows[0]);
+
+          // Update inventory
+          await this.updateInventory(item.medicineId, -item.quantity, sessionId, tracer, execute);
+        }
+
+        if (requestId) {
+          await execute(`INSERT INTO agent_actions (session_id, agent_type, action_type, input_data, output_data, execution_status)
+            VALUES ($1, 'action_execution', 'order_reserved', $2, $3, 'success')`,
+            [sessionId, { requestId }, { order, orderItems }]);
+        }
+        return { order, orderItems };
+      });
+      const { order, orderItems } = result;
 
       tracer.logDecision(
         'Order Created',
@@ -83,13 +94,11 @@ export class ActionExecutionAgent {
         { order, orderItems }
       );
 
-      const result = { order, orderItems };
       await tracer.end(result);
 
       return result;
 
     } catch (error) {
-      await query('ROLLBACK');
       console.error('Error creating order:', error);
       
       tracer.logDecision(
@@ -106,7 +115,7 @@ export class ActionExecutionAgent {
   /**
    * Update medicine inventory
    */
-  async updateInventory(medicineId, quantityChange, sessionId, parentTracer = null) {
+  async updateInventory(medicineId, quantityChange, sessionId, parentTracer = null, execute = query) {
     const tracer = parentTracer || new AgentTracer(sessionId, 'action_execution');
     
     if (!parentTracer) {
@@ -114,15 +123,16 @@ export class ActionExecutionAgent {
     }
 
     try {
-      const result = await query(`
+      const result = await execute(`
         UPDATE medicines 
         SET stock_quantity = stock_quantity + $1,
             updated_at = NOW()
-        WHERE id = $2
+        WHERE id = $2 AND stock_quantity + $1 >= 0
         RETURNING *
       `, [quantityChange, medicineId]);
 
       const medicine = result.rows[0];
+      if (!medicine) throw new Error('Insufficient available stock');
 
       tracer.logToolCall(
         'inventory_update',
@@ -136,7 +146,7 @@ export class ActionExecutionAgent {
 
       // Check for low stock
       if (medicine.stock_quantity < 50) {
-        await this.triggerLowStockAlert(medicine, sessionId, tracer);
+        await this.triggerLowStockAlert(medicine, sessionId, tracer, execute);
       }
 
       if (!parentTracer) {
@@ -159,9 +169,9 @@ export class ActionExecutionAgent {
   /**
    * Trigger low stock alert
    */
-  async triggerLowStockAlert(medicine, sessionId, tracer) {
+  async triggerLowStockAlert(medicine, sessionId, tracer, execute = query) {
     try {
-      await query(`
+      await execute(`
         INSERT INTO proactive_alerts 
         (consumer_id, medicine_id, alert_type, alert_message, triggered_at)
         VALUES ($1, $2, $3, $4, NOW())
@@ -188,7 +198,6 @@ export class ActionExecutionAgent {
    */
   async triggerFulfillmentWebhook(order, orderItems, sessionId) {
     console.log('🔍 DEBUG: triggerFulfillmentWebhook called');
-    console.log('🔍 DEBUG: this.webhookUrl =', this.webhookUrl);
     console.log('🔍 DEBUG: Checking condition:', this.webhookUrl && this.webhookUrl !== 'https://webhook.site/your-unique-url');
     
     const tracer = new AgentTracer(sessionId, 'action_execution');
@@ -215,7 +224,7 @@ export class ActionExecutionAgent {
 
       if (this.webhookUrl && this.webhookUrl !== 'https://webhook.site/your-unique-url') {
         const response = await axios.post(this.webhookUrl, payload, {
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', 'Idempotency-Key': `fulfillment-${order.id}` },
           timeout: 5000
         });
 
@@ -227,13 +236,6 @@ export class ActionExecutionAgent {
             success: true 
           }
         );
-
-        // Update order to mark webhook as sent
-        await query(`
-          UPDATE orders 
-          SET fulfillment_webhook_sent = true 
-          WHERE id = $1
-        `, [order.id]);
 
         await tracer.end({ success: true, response: response.data });
         return { success: true, response: response.data };
@@ -269,14 +271,14 @@ export class ActionExecutionAgent {
   /**
    * Send order confirmation (Email/WhatsApp)
    */
-  async sendOrderConfirmation(order, consumer, orderItems, sessionId) {
+  async sendOrderConfirmation(order, consumer, orderItems, sessionId, execute = query) {
     const tracer = new AgentTracer(sessionId, 'action_execution');
     tracer.startTrace('send_order_confirmation');
 
     try {
       // Get medicine names for items
       const medicineIds = orderItems.map(item => item.medicine_id);
-      const medicinesResult = await query(`
+      const medicinesResult = await execute(`
         SELECT id, medicine_name FROM medicines WHERE id = ANY($1)
       `, [medicineIds]);
 
@@ -365,7 +367,6 @@ const notificationPayload = {
           console.log('\n════════════════════════════════════════════════════════');
           console.log('📧 SENDING NOTIFICATION WEBHOOK TO ZAPIER');
           console.log('════════════════════════════════════════════════════════');
-          console.log('🔗 Webhook URL:', process.env.NOTIFICATION_WEBHOOK_URL);
           console.log('📦 Payload:', JSON.stringify(notificationPayload, null, 2));
           console.log('════════════════════════════════════════════════════════\n');
 
@@ -375,7 +376,8 @@ const notificationPayload = {
             {
               headers: { 
                 'Content-Type': 'application/json',
-                'User-Agent': 'MediFlow-AI/1.0'
+                'User-Agent': 'MediFlow-AI/1.0',
+                'Idempotency-Key': `notification-${order.id}`
               },
               timeout: 10000,
               validateStatus: (status) => status < 500
@@ -387,11 +389,10 @@ const notificationPayload = {
           console.log('════════════════════════════════════════════════════════');
           console.log('📊 Status Code:', response.status);
           console.log('📊 Status Text:', response.statusText);
-          console.log('📄 Response Headers:', JSON.stringify(response.headers, null, 2));
           console.log('📄 Response Body:', JSON.stringify(response.data, null, 2));
           console.log('════════════════════════════════════════════════════════\n');
 
-          if (response.status === 200 || response.status === 201) {
+          if (response.status >= 200 && response.status < 300) {
             if (response.data && response.data.status === 'error') {
               console.error('⚠️  Zapier returned error in response body:', response.data);
               throw new Error(`Zapier error: ${response.data.message || 'Unknown error'}`);
@@ -426,10 +427,8 @@ const notificationPayload = {
             console.error('📊 Error Status:', error.response.status);
             console.error('📊 Error Status Text:', error.response.statusText);
             console.error('📄 Error Response:', JSON.stringify(error.response.data, null, 2));
-            console.error('📄 Error Headers:', JSON.stringify(error.response.headers, null, 2));
           } else if (error.request) {
             console.error('📡 No response received from Zapier');
-            console.error('🔍 Request details:', error.request);
             console.error('💡 Possible causes:');
             console.error('   - Zapier webhook URL is incorrect');
             console.error('   - Network connectivity issues');
@@ -458,11 +457,10 @@ const notificationPayload = {
             }
           );
 
-          console.error('⚠️  Order created successfully but notification failed');
+          throw error;
         }
       } else {
         console.log('⚠️  NOTIFICATION_WEBHOOK_URL not configured or is placeholder');
-        console.log('📝 Current value:', process.env.NOTIFICATION_WEBHOOK_URL);
       }
 
       // For development, log to console
@@ -478,8 +476,9 @@ const notificationPayload = {
         console.log(`Hi ${consumer.name}! Your pharmacy order #${order.id} is confirmed. Total: $${order.total_amount}`);
       }
 
-      await tracer.end({ success: true, messagesSent: 1 });
-      return { success: true };
+      const mocked = !this.notificationUrl || this.notificationUrl === 'https://api.example.com/notifications';
+      await tracer.end({ success: true, messagesSent: mocked ? 0 : 1 });
+      return { success: true, mocked };
 
     } catch (error) {
       console.error('❌ Error in sendOrderConfirmation:', error);
@@ -493,77 +492,35 @@ const notificationPayload = {
    * Called AFTER payment succeeds
    */
   async confirmOrderAndAutomate(orderId, sessionId) {
-    const tracer = new AgentTracer(sessionId, 'action_execution');
-    tracer.startTrace('confirm_order_full_automation');
-
-    try {
-      console.log(`\n💳 CONFIRMING ORDER #${orderId} AFTER PAYMENT\n`);
-
-      // Get order details
-      const orderResult = await query(`
-        SELECT o.*, c.name, c.email, c.phone
-        FROM orders o
-        JOIN consumers c ON o.consumer_id = c.id
-        WHERE o.id = $1
-      `, [orderId]);
-
-      if (orderResult.rows.length === 0) {
-        throw new Error('Order not found');
-      }
-
-      const order = orderResult.rows[0];
-
-      // Get order items
-      const itemsResult = await query(`
-        SELECT * FROM order_items WHERE order_id = $1
-      `, [orderId]);
-
-      const orderItems = itemsResult.rows;
-
-      // Update order status to confirmed (payment already updated by webhook)
-      await query(`
-        UPDATE orders 
-        SET status = 'confirmed', updated_at = NOW()
-        WHERE id = $1
-      `, [orderId]);
-
-      tracer.logDecision(
-        'Order Confirmed After Payment',
-        `Order #${orderId} payment verified, status updated to confirmed`,
-        { orderId, paymentStatus: order.payment_status }
-      );
-
-      // Trigger fulfillment webhook
-      console.log('📦 Triggering fulfillment webhook...');
-      await this.triggerFulfillmentWebhook(order, orderItems, sessionId);
-
-      // Send confirmation to consumer
-      console.log('📧 Sending order confirmation...');
-      await this.sendOrderConfirmation(
-        order, 
-        { name: order.name, email: order.email, phone: order.phone },
-        orderItems,
-        sessionId
-      );
-
-      const result = {
-        success: true,
-        orderId: order.id,
-        status: 'confirmed',
-        paymentStatus: 'paid',
-        automationCompleted: true
-      };
-
-      console.log(' Order automation completed successfully\n');
-
-      await tracer.end(result);
-      return result;
-
-    } catch (error) {
-      console.error('❌ Error in order automation:', error);
-      await tracer.end({ error: error.message }, { status: 'error' });
-      throw error;
+    for (const channel of ['fulfillment', 'notification']) {
+      await withTransaction(async (execute) => {
+        const { rows: [order] } = await execute(`
+          SELECT o.*, c.name, c.email, c.phone FROM orders o
+          JOIN consumers c ON c.id = o.consumer_id WHERE o.id = $1 FOR UPDATE OF o
+        `, [orderId]);
+        if (order.payment_status !== 'paid') throw new Error('Payment is pending');
+        const fulfillment = channel === 'fulfillment';
+        if (fulfillment && order.fulfillment_webhook_sent) return;
+        if (!fulfillment) {
+          const receipt = await execute(`SELECT 1 FROM agent_actions WHERE session_id = $1
+            AND action_type = 'order_confirmation_sent' LIMIT 1`, [sessionId]);
+          if (receipt.rowCount) return;
+        }
+        const { rows: items } = await execute('SELECT * FROM order_items WHERE order_id = $1', [orderId]);
+        const delivery = fulfillment
+          ? await this.triggerFulfillmentWebhook(order, items, sessionId)
+          : await this.sendOrderConfirmation(order, order, items, sessionId, execute);
+        if (!delivery.success) throw new Error(delivery.error);
+        if (delivery.mocked) return;
+        if (fulfillment) {
+          await execute('UPDATE orders SET fulfillment_webhook_sent = true WHERE id = $1', [orderId]);
+        } else {
+          await execute(`INSERT INTO agent_actions (session_id, agent_type, action_type, execution_status)
+            VALUES ($1, 'action_execution', 'order_confirmation_sent', 'success')`, [sessionId]);
+        }
+      });
     }
+    return { success: true, orderId, status: 'confirmed', paymentStatus: 'paid' };
   }
 
   /**

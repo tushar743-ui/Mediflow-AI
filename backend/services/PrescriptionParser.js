@@ -235,6 +235,7 @@ import { fileURLToPath } from "url";
 import sharp from "sharp";
 import Tesseract from "tesseract.js";
 import fetch from "node-fetch";
+import { createChatModel } from "../config/chat-model.js";
 
 // Tesseract caches <lang>.traineddata on disk. Vercel's FS is read-only except
 // /tmp, so point it at the traineddata bundled in backend/ when that exists
@@ -252,12 +253,39 @@ const TESS_CACHE_PATH = fsSync.existsSync(path.join(BACKEND_DIR, "eng.traineddat
  * 2. Images → Fall back to Tesseract OCR + Groq text extraction if vision fails
  * 3. PDFs  → Extract text with pdfjs, fall back to OCR if scanned
  */
+async function requestGroq(options) {
+  for (let attempt = 0; ; attempt++) {
+    const response = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+      ...options, signal: AbortSignal.timeout(30000),
+    });
+    if (![429, 502, 503, 504].includes(response.status) || attempt >= 2) return response;
+    const retryAfter = Number(response.headers.get('retry-after'));
+    const delay = retryAfter > 0 ? retryAfter * 1000 : 2000 * (attempt + 1);
+    if (delay > 30000) return response;
+    await response.text();
+    await new Promise(resolve => setTimeout(resolve, delay));
+  }
+}
+
 export class PrescriptionParser {
   async parsePrescription(filePath, fileType) {
     try {
       console.log(`📄 Parsing prescription: ${filePath} (${fileType})`);
 
       // ── IMAGE ────────────────────────────────────────────────────────────────
+      if (['image/heic', 'image/heif'].includes(fileType)) {
+        const { default: decode } = await import('heic-decode');
+        const { data, width, height } = await decode({ buffer: await fs.readFile(filePath) });
+        const png = filePath + '_decoded.png';
+        try {
+          await sharp(Buffer.from(data.buffer, data.byteOffset, data.byteLength), {
+            raw: { width, height, channels: 4 },
+          }).png().toFile(png);
+          return await this.parsePrescription(png, 'image/png');
+        } finally {
+          await fs.unlink(png).catch(() => {});
+        }
+      }
       if (fileType && fileType.startsWith("image/")) {
         // Strategy 1: Send image directly to Groq vision — best for handwriting
         const visionResult = await this.extractWithGroqVision(filePath);
@@ -274,7 +302,6 @@ export class PrescriptionParser {
         // Strategy 2: OCR fallback → Groq text extraction
         console.log("⚠️ Vision model found no medicines, falling back to OCR...");
         const ocrText = await this.ocrImage(filePath);
-        console.log("📝 OCR text preview:", ocrText.substring(0, 200));
         const structured = await this.extractWithGroq(ocrText);
         return {
           success: Array.isArray(structured.medicines) && structured.medicines.length > 0,
@@ -286,21 +313,7 @@ export class PrescriptionParser {
 
       // ── PDF ──────────────────────────────────────────────────────────────────
       if (fileType === "application/pdf") {
-        let extractedText = await this.parsePdfToText(filePath);
-
-        if (!extractedText || extractedText.trim().length < 20) {
-          console.log("📷 PDF looks scanned. Running OCR...");
-          extractedText = await this.ocrPdf(filePath);
-        }
-
-        console.log("📝 PDF text preview:", extractedText.substring(0, 200));
-        const structured = await this.extractWithGroq(extractedText);
-        return {
-          success: Array.isArray(structured.medicines) && structured.medicines.length > 0,
-          rawText: extractedText,
-          medicines: structured.medicines || [],
-          patientInfo: structured.patientInfo || {},
-        };
+        return await this.parsePdf(filePath);
       }
 
       return { success: false, error: "Unsupported file type" };
@@ -322,30 +335,27 @@ export class PrescriptionParser {
 
     try {
       // Preprocess image for better vision model results
-      const processedPath = `${filePath}_vision.jpg`;
-      await sharp(filePath)
-        .rotate()                          // auto-rotate based on EXIF
+      const imageBuffer = await sharp(filePath)
+        .rotate()
         .resize({ width: 1600, withoutEnlargement: true })
+        .flatten({ background: 'white' })
         .jpeg({ quality: 90 })
-        .toFile(processedPath);
-
-      const imageBuffer = await fs.readFile(processedPath);
+        .toBuffer();
       const base64Image = imageBuffer.toString("base64");
-      await fs.unlink(processedPath).catch(() => {});
 
       // Detect mime type for base64 header
       const mimeType = "image/jpeg";
 
       console.log("🔭 Sending image to Groq vision model...");
 
-      const response = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+      const response = await requestGroq({
         method: "POST",
         headers: {
           Authorization: `Bearer ${apiKey}`,
           "Content-Type": "application/json",
         },
         body: JSON.stringify({
-          model: "qwen/qwen3.8-27b", // Groq's vision-capable model (text + image)
+          model: process.env.GROQ_VISION_MODEL || "qwen/qwen3.8-27b", // Groq's vision-capable model (text + image)
           temperature: 0,
           max_tokens: 1024,
           response_format: { type: "json_object" },
@@ -361,13 +371,9 @@ export class PrescriptionParser {
                 },
                 {
                   type: "text",
-                  text: `This is a doctor's handwritten prescription. 
-Extract ALL medicine names you can see, even if the handwriting is difficult.
-
-Common medicine name patterns to look for:
-- Brand names (e.g. Allegra, Crocin, Wysolone, Pacimol, Dolo, Pan, Azithral)
-- Names followed by numbers (e.g. "Allegra 120", "Pacimol 650", "Pan 40")
-- Even partially readable names — make your best guess
+                  text: `Transcribe the printed or handwritten prescription shown in the image.
+Copy legible medicine names as written. Omit an entry if its name cannot be read.
+Leave unclear strengths and quantities null.
 
 Return ONLY valid JSON in this exact format:
 {
@@ -386,7 +392,7 @@ Return ONLY valid JSON in this exact format:
 }
 
 Rules:
-- Include ALL medicines you can identify, even partially readable ones
+- Include only medicine names you can read in the image
 - Do NOT include instructions like "once daily" in the name field
 - If quantity number is circled on the prescription, use that as quantity
 - Return empty medicines array [] if truly nothing is readable`,
@@ -408,7 +414,6 @@ Rules:
       if (!content) return null;
 
       const parsed = JSON.parse(content);
-      console.log("🔭 Vision extracted:", JSON.stringify(parsed.medicines));
       return {
         medicines: Array.isArray(parsed.medicines) ? parsed.medicines : [],
         patientInfo: parsed.patientInfo || {},
@@ -424,7 +429,7 @@ Rules:
   // PDF TEXT EXTRACTION
   // ═══════════════════════════════════════════════════════════════════════════
 
-  async parsePdfToText(filePath) {
+  async parsePdf(filePath) {
     const pdfjsLib = await import("pdfjs-dist/legacy/build/pdf.mjs");
     const dataBuffer = await fs.readFile(filePath);
     const uint8Array = new Uint8Array(dataBuffer);
@@ -432,59 +437,45 @@ Rules:
     const loadingTask = pdfjsLib.getDocument({ data: uint8Array });
     const pdf = await loadingTask.promise;
 
-    let fullText = "";
-    for (let i = 1; i <= pdf.numPages; i++) {
-      const page = await pdf.getPage(i);
-      const content = await page.getTextContent();
-      const pageText = content.items.map((it) => it.str || "").join(" ");
-      fullText += pageText + "\n";
+    const pages = [];
+    const medicines = [];
+    const patientInfo = {};
+    try {
+      for (let i = 1; i <= pdf.numPages; i++) {
+        const page = await pdf.getPage(i);
+        const content = await page.getTextContent();
+        const text = content.items.map(item => item.str || '').join(' ').trim();
+        const result = text.length >= 20
+          ? { rawText: text, ...await this.extractWithGroq(text) }
+          : await this.ocrPdfPage(page, filePath, i);
+        pages.push(result.rawText);
+        medicines.push(...(result.medicines || []));
+        for (const [key, value] of Object.entries(result.patientInfo || {})) {
+          if (value && !patientInfo[key]) patientInfo[key] = value;
+        }
+        page.cleanup();
+      }
+      return { success: medicines.length > 0, medicines, patientInfo, rawText: pages.join('\n') };
+    } finally {
+      await pdf.destroy();
     }
-
-    return fullText.trim();
   }
 
-  // ═══════════════════════════════════════════════════════════════════════════
-  // OCR PDF (render pages → image → OCR)
-  // ═══════════════════════════════════════════════════════════════════════════
-
-  async ocrPdf(filePath) {
-    const pdfjsLib = await import("pdfjs-dist/legacy/build/pdf.mjs");
+  async ocrPdfPage(page, filePath, index) {
     const { createCanvas } = await import("@napi-rs/canvas");
-
-    const dataBuffer = await fs.readFile(filePath);
-    const uint8Array = new Uint8Array(dataBuffer);
-
-    const loadingTask = pdfjsLib.getDocument({ data: uint8Array });
-    const pdf = await loadingTask.promise;
-
-    let combined = "";
-
-    for (let i = 1; i <= Math.min(pdf.numPages, 2); i++) {
-      const page = await pdf.getPage(i);
-      const viewport = page.getViewport({ scale: 3.0 });
-
-      const canvas = createCanvas(viewport.width, viewport.height);
-      const ctx = canvas.getContext("2d");
-
-      await page.render({ canvasContext: ctx, viewport }).promise;
-
-      const imgBuffer = canvas.toBuffer("image/png");
-      const tempPath = `${filePath}_page_${i}.png`;
-      await fs.writeFile(tempPath, imgBuffer);
-
-      // Try vision model on PDF page image too
-      const visionResult = await this.extractWithGroqVision(tempPath);
-      if (visionResult?.medicines?.length > 0) {
-        combined += visionResult.medicines.map(m => m.name).join("\n") + "\n";
-      } else {
-        const text = await this.ocrImage(tempPath);
-        combined += text + "\n";
-      }
-
+    const viewport = page.getViewport({ scale: 2 });
+    const canvas = createCanvas(viewport.width, viewport.height);
+    await page.render({ canvasContext: canvas.getContext("2d"), viewport }).promise;
+    const tempPath = `${filePath}_page_${index}.png`;
+    try {
+      await fs.writeFile(tempPath, canvas.toBuffer("image/png"));
+      const vision = await this.extractWithGroqVision(tempPath);
+      if (vision?.medicines?.length) return { ...vision, rawText: JSON.stringify(vision.medicines) };
+      const rawText = await this.ocrImage(tempPath);
+      return { rawText, ...await this.extractWithGroq(rawText) };
+    } finally {
       await fs.unlink(tempPath).catch(() => {});
     }
-
-    return combined.trim();
   }
 
   // ═══════════════════════════════════════════════════════════════════════════
@@ -497,6 +488,7 @@ Rules:
     try {
       await sharp(filePath)
         .rotate()                                         // fix EXIF rotation
+        .flatten({ background: 'white' })
         .greyscale()
         .normalize()                                      // auto contrast
         .resize({ width: 2000 })                          // upscale FIRST so small scans have pixels to read
@@ -525,74 +517,25 @@ Rules:
   // ═══════════════════════════════════════════════════════════════════════════
 
   async extractWithGroq(text) {
-    const apiKey = process.env.GROQ_API_KEY;
-    const model = process.env.LLM_MODEL || "qwen/qwen3.8-27b";
+    if (!text?.trim()) return { medicines: [], patientInfo: {} };
 
-    if (!apiKey) throw new Error("GROQ_API_KEY missing in .env");
-    if (!text || text.trim().length < 10) return { medicines: [], patientInfo: {} };
-
-    const response = await fetch("https://api.groq.com/openai/v1/chat/completions", {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        "Content-Type": "application/json",
+    const response = await createChatModel(0).invoke([
+      {
+        role: "system",
+        content: `Extract prescription data from the supplied OCR text. Return a JSON object
+with "patientInfo" (patientName, date, doctorName) and "medicines" (an array of
+objects with name, dosage, quantity). Copy only legible medicine names and
+strengths present in the text. Keep the name and strength in separate fields.
+Use null for missing or uncertain fields. Only include quantity when an explicit
+dispense count is written. Omit unreadable names and return an empty medicines
+array if no medicine can be identified.`,
       },
-      body: JSON.stringify({
-        model,
-        temperature: 0,
-        response_format: { type: "json_object" },
-        messages: [
-          {
-            role: "system",
-            content: `You extract structured prescription data from OCR text (which may have errors).
-            
-Return ONLY valid JSON:
-{
-  "patientInfo": {
-    "patientName": string|null,
-    "date": string|null,
-    "doctorName": string|null
-  },
-  "medicines": [
-    {
-      "name": string,
-      "dosage": string|null,
-      "quantity": number|null
-    }
-  ]
-}
-
-Rules:
-- OCR text may have errors — use context to infer medicine names
-- Common corrections: "Allegra", "Wysolone", "Pacimol", "Dolo", "Pan", "Azithral"
-- Do NOT include instruction phrases like "Once daily" in name field
-- Only use quantity numbers explicitly present in text
-- Return all medicines you can identify`,
-          },
-          { role: "user", content: text },
-        ],
-      }),
-    });
-
-    if (!response.ok) {
-      const errTxt = await response.text().catch(() => "");
-      console.error("Groq Error:", response.status, errTxt);
-      return { medicines: [], patientInfo: {} };
-    }
-
-    const data = await response.json();
-    const content = data?.choices?.[0]?.message?.content;
-    if (!content) return { medicines: [], patientInfo: {} };
-
-    try {
-      const parsed = JSON.parse(content);
-      return {
-        medicines: Array.isArray(parsed.medicines) ? parsed.medicines : [],
-        patientInfo: parsed.patientInfo || {},
-      };
-    } catch (e) {
-      console.error("Groq JSON parse failed:", e, "Raw:", content?.slice?.(0, 300));
-      return { medicines: [], patientInfo: {} };
-    }
+      { role: "user", content: text },
+    ], { response_format: { type: "json_object" } });
+    const parsed = JSON.parse(response.content);
+    return {
+      medicines: Array.isArray(parsed.medicines) ? parsed.medicines.filter(m => typeof m?.name === 'string' && m.name.trim()) : [],
+      patientInfo: parsed.patientInfo || {},
+    };
   }
 }

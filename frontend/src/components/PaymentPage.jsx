@@ -4,6 +4,7 @@ import { loadStripe } from '@stripe/stripe-js';
 import { Elements, CardElement, useStripe, useElements } from '@stripe/react-stripe-js';
 import axios from 'axios';
 import './PaymentPage.css';
+import { API_BASE_URL as apiBaseUrl } from '../apiBaseUrl';
 
 // Load Stripe (outside component to avoid recreating)
 const stripePromise = loadStripe(import.meta.env.VITE_STRIPE_PUBLISHABLE_KEY);
@@ -31,6 +32,10 @@ function PaymentForm({ orderDetails, apiBaseUrl, onSuccess, onError }) {
         amount: Math.round(orderDetails.total_amount * 100), // Convert to cents
       });
 
+      if (data.status === 'succeeded') {
+        await onSuccess(data.paymentIntentId);
+        return;
+      }
       // Step 2: Confirm payment with Stripe
       const result = await stripe.confirmCardPayment(data.clientSecret, {
         payment_method: {
@@ -49,7 +54,7 @@ function PaymentForm({ orderDetails, apiBaseUrl, onSuccess, onError }) {
       } else if (result.paymentIntent.status === 'succeeded') {
         // Payment succeeded
         console.log('Payment successful!', result.paymentIntent);
-        onSuccess(result.paymentIntent.id);
+        await onSuccess(result.paymentIntent.id);
       }
     } catch (error) {
       console.error('Payment error:', error);
@@ -122,10 +127,10 @@ function PaymentForm({ orderDetails, apiBaseUrl, onSuccess, onError }) {
 function PaymentPage() {
   const { orderId } = useParams();
   const navigate = useNavigate();
-  const apiBaseUrl = import.meta.env.VITE_API_URL || 'https://mediflow-ai-three.vercel.app';
 
   const [orderDetails, setOrderDetails] = useState(null);
   const [loading, setLoading] = useState(true);
+  const [settledIntent, setSettledIntent] = useState(null);
   const [error, setError] = useState('');
 
   useEffect(() => {
@@ -135,6 +140,14 @@ function PaymentPage() {
   const loadOrderDetails = async () => {
     try {
       const response = await axios.get(`${apiBaseUrl}/api/orders/${orderId}`);
+      if (response.data.payment_status === 'paid') {
+        navigate(`/payment/success/${orderId}`, { replace: true });
+        return;
+      }
+      if (response.data.status === 'cancelled') {
+        navigate('/payment/cancelled', { replace: true });
+        return;
+      }
       setOrderDetails(response.data);
       setLoading(false);
     } catch (error) {
@@ -151,8 +164,7 @@ function PaymentPage() {
 
     try {
       await axios.post(`${apiBaseUrl}/api/orders/${orderId}/cancel`);
-      alert('Order cancelled successfully');
-      navigate('/chat');
+      navigate('/payment/cancelled');
     } catch (error) {
       console.error('Error cancelling order:', error);
       alert('Failed to cancel order. Please try again.');
@@ -160,6 +172,7 @@ function PaymentPage() {
   };
 
   const handlePaymentSuccess = async (paymentIntentId) => {
+    setSettledIntent(paymentIntentId);
     try {
       // Confirm order on backend
       await axios.put(`${apiBaseUrl}/api/orders/${orderId}/confirm`, {
@@ -170,7 +183,8 @@ function PaymentPage() {
       navigate(`/payment/success/${orderId}`);
     } catch (error) {
       console.error('Error confirming order:', error);
-      alert('Payment successful but order confirmation failed. Please contact support.');
+      await loadOrderDetails();
+
     }
   };
 
@@ -272,20 +286,24 @@ function PaymentPage() {
           <div className="payment-form-card">
             <h2>Payment Information</h2>
 
-            <Elements stripe={stripePromise}>
-              <PaymentForm
-                orderDetails={orderDetails}
-                apiBaseUrl={apiBaseUrl}
-                onSuccess={handlePaymentSuccess}
-                onError={handlePaymentError}
-              />
-            </Elements>
+            {settledIntent ? (
+              <button onClick={() => handlePaymentSuccess(settledIntent)} className="pay-button">Check payment confirmation</button>
+            ) : (
+              <Elements stripe={stripePromise}>
+                <PaymentForm
+                  orderDetails={orderDetails}
+                  apiBaseUrl={apiBaseUrl}
+                  onSuccess={handlePaymentSuccess}
+                  onError={handlePaymentError}
+                />
+              </Elements>
+            )}
 
             <div className="divider">
               <span>or</span>
             </div>
 
-            <button onClick={handleCancelOrder} className="cancel-order-btn">
+            <button onClick={handleCancelOrder} disabled={!!settledIntent} className="cancel-order-btn">
               Cancel Order
             </button>
           </div>

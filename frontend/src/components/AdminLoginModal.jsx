@@ -5,13 +5,17 @@ function AdminLoginModal({ onSubmit, onClose }) {
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');
 
-  const handleSubmit = (e) => {
+  const handleSubmit = async (e) => {
     e.preventDefault();
     if (!password.trim()) {
       setError('Please enter a password');
       return;
     }
-    onSubmit(password);
+    try {
+      await onSubmit(password);
+    } catch (failure) {
+      setError(failure.response?.status === 401 ? 'Enter your admin password to unlock the dashboard.' : 'Reconnect and try signing in again.');
+    }
   };
 
   const handleClose = (e) => {

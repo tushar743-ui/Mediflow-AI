@@ -2,7 +2,7 @@ import React from 'react';
 import { useNavigate } from 'react-router-dom';
 import './OrderReviewModal.css';
 
-function OrderReviewModal({ orderDetails, onClose }) {
+function OrderReviewModal({ orderDetails, onClose, onCancel }) {
   const navigate = useNavigate();
 
   if (!orderDetails) return null;
@@ -12,9 +12,7 @@ function OrderReviewModal({ orderDetails, onClose }) {
     onClose();
   };
 
-  const handleCancel = () => {
-    onClose();
-  };
+  const handleCancel = () => onCancel(orderDetails.orderId);
 
   return (
     <div className="modal-overlay" onClick={onClose}>

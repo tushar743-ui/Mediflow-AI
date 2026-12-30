@@ -7,8 +7,13 @@ function PrescriptionUpload({ apiBaseUrl, onMedicinesExtracted, consumerId, cust
   const [error, setError] = useState('');
 
   const handleFileSelect = async (event) => {
-    const file = event.target.files[0];
+    let file = event.target.files[0];
+    event.target.value = '';
     if (!file) return;
+    if ((!file.type || file.type === 'application/octet-stream') && /\.hei[cf]$/i.test(file.name)) {
+      const type = file.name.toLowerCase().endsWith('.heic') ? 'image/heic' : 'image/heif';
+      file = new File([file], file.name, { type });
+    }
 
     const allowedTypes = [
       'image/jpeg',
@@ -82,7 +87,7 @@ function PrescriptionUpload({ apiBaseUrl, onMedicinesExtracted, consumerId, cust
       <input
         type="file"
         id="prescription-file"
-        accept="image/*,.pdf"
+        accept="image/jpeg,image/png,image/heic,image/heif,.heic,.heif,.pdf"
         onChange={handleFileSelect}
         style={{ display: 'none' }}
         disabled={uploading}

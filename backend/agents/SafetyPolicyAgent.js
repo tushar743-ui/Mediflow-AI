@@ -1,4 +1,4 @@
-import { ChatGroq } from "@langchain/groq";
+import { createChatModel } from '../config/chat-model.js';
 import { AgentTracer } from '../config/langfuse.js';
 import { query } from '../config/database.js';
 
@@ -9,11 +9,7 @@ import { query } from '../config/database.js';
  */
 export class SafetyPolicyAgent {
   constructor() {
-    this.model = new ChatGroq({
-      model: 'qwen/qwen3.8-27b',
-      temperature: 0,
-      apiKey: process.env.GROQ_API_KEY,
-    });
+    this.model = createChatModel(0);
   }
 
   /**
@@ -87,7 +83,8 @@ export class SafetyPolicyAgent {
 
       //  FIX: Sanitize quantity BEFORE any checks
       // This prevents "Allegra 120" → quantity:120 or "Pacimol 650" → quantity:650
-      const sanitizedQuantity = this.sanitizeQuantity(
+      const sanitizedQuantity = orderRequest.quantityConfirmed && Number.isInteger(orderRequest.quantity) &&
+        orderRequest.quantity >= 1 && orderRequest.quantity <= 60 ? orderRequest.quantity : this.sanitizeQuantity(
         medicineData.medicine_name,
         orderRequest.quantity
       );
@@ -279,7 +276,7 @@ export class SafetyPolicyAgent {
        WHERE consumer_id = $1 
        AND medicine_id = $2 
        AND verified = true 
-       AND (expiry_date IS NULL OR expiry_date > CURRENT_DATE)
+       AND (expiry_date IS NULL OR expiry_date >= CURRENT_DATE)
        ORDER BY prescription_date DESC 
        LIMIT 1`,
       [consumerId, medicineData.id]
@@ -352,16 +349,10 @@ Return this exact format:
 
       const jsonMatch = content.match(/\{[\s\S]*\}/);
 
-      if (!jsonMatch) {
-        return {
-          check: 'dosage_safety',
-          passed: true,
-          severity: 'ok',
-          reason: 'Dosage check completed - appears reasonable'
-        };
+      const analysis = jsonMatch && JSON.parse(jsonMatch[0]);
+      if (typeof analysis?.passed !== 'boolean' || !['ok', 'warning', 'critical'].includes(analysis.severity)) {
+        throw new Error('Incomplete dosage assessment');
       }
-
-      const analysis = JSON.parse(jsonMatch[0]);
 
       return {
         check: 'dosage_safety',
@@ -374,9 +365,9 @@ Return this exact format:
       console.error('Error in dosage safety check:', error);
       return {
         check: 'dosage_safety',
-        passed: true,
-        severity: 'ok',
-        reason: 'Safety check completed with default approval'
+        passed: false,
+        severity: 'critical',
+        reason: 'A pharmacist must review the dosage before this order can proceed.'
       };
     }
   }

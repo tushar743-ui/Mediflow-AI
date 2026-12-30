@@ -1,5 +1,5 @@
-import React, { useState, useEffect } from 'react';
-import { Routes, Route, useNavigate, useLocation } from 'react-router-dom';
+import React, { useState, useEffect, useLayoutEffect, useRef } from 'react';
+import { Routes, Route, Navigate, useNavigate, useLocation } from 'react-router-dom';
 import axios from 'axios';
 import ChatInterface from './components/ChatInterface';
 import AdminDashboard from './components/AdminDashboard';
@@ -10,10 +10,9 @@ import PaymentPage from './components/PaymentPage';
 import PaymentSuccess from './components/PaymentSuccess';
 import PaymentCancelled from './components/PaymentCancelled';
 import InventoryPage from './components/InventoryPage';
-import { useClerk, UserButton, useUser } from '@clerk/clerk-react';
+import { useClerk, UserButton, useUser, useAuth } from '@clerk/clerk-react';
 import './App.css';
-
-const API_BASE_URL = import.meta.env.VITE_API_URL || 'https://mediflow-ai-three.vercel.app';
+import { API_BASE_URL } from './apiBaseUrl';
 
 function App() {
   const navigate = useNavigate();
@@ -21,12 +20,50 @@ function App() {
   const { signOut } = useClerk();
   const { user, isLoaded, isSignedIn } = useUser(); // Get Clerk user info
 
+  const { getToken } = useAuth();
+  useLayoutEffect(() => {
+    if (!isSignedIn) return;
+    const apiOrigin = new URL(API_BASE_URL, window.location.origin).origin;
+    const targetsApi = config => {
+      const target = new URL(config.url, window.location.origin);
+      return target.origin === apiOrigin && target.pathname.startsWith('/api/');
+    };
+    const interceptor = axios.interceptors.request.use(async config => {
+      if (targetsApi(config)) {
+        const token = await getToken({ skipCache: Boolean(config.refreshSession) });
+        if (token) config.headers.Authorization = `Bearer ${token}`;
+      }
+      return config;
+    });
+    const recovery = axios.interceptors.response.use(undefined, async error => {
+      const config = error.config;
+      if (!config || !targetsApi(config) || config.retried || config.signal?.aborted) throw error;
+      const status = error.response?.status;
+      const path = new URL(config.url, window.location.origin).pathname;
+      const admin = path.startsWith('/api/admin/');
+      const refresh = !admin && status === 401;
+      const replayable = config.method === 'get' || path === '/api/consumers' ||
+        path === '/api/voice/transcribe' || path === '/api/stripe/create-payment-intent' || /^\/api\/orders\/\d+\/(cancel|confirm)$/.test(path) ||
+        (path === '/api/conversation/message' && config.data && JSON.parse(config.data).requestId);
+      if (!refresh && !(replayable && (!status || [502,503,504].includes(status)))) throw error;
+      await new Promise(resolve => setTimeout(resolve, 350));
+      return axios.request({ ...config, retried: true, refreshSession: refresh });
+    });
+    return () => {
+      axios.interceptors.request.eject(interceptor);
+      axios.interceptors.response.eject(recovery);
+    };
+  }, [getToken, isSignedIn]);
+
   const [selectedConsumer, setSelectedConsumer] = useState(null);
   const [sessionId, setSessionId] = useState(null);
   const [consumers, setConsumers] = useState([]);
   const [loading, setLoading] = useState(false);
-  const [adminUnlocked, setAdminUnlocked] = useState(false);
+  const [profileUnavailable, setProfileUnavailable] = useState(false);
+  const [adminUnlocked, setAdminUnlocked] = useState(() => localStorage.getItem('adminUnlocked') === 'true');
   const [showLoginModal, setShowLoginModal] = useState(false);
+  const startingSession = useRef(false);
+  const sessionKey = `pharmacy-chat:${user?.id || user?.primaryEmailAddress?.emailAddress}`;
   const [sidebarOpen, setSidebarOpen] = useState(false);
 
   // Redirect to landing if not signed in (except on landing page)
@@ -43,11 +80,16 @@ function App() {
     }
   }, [isLoaded, isSignedIn, location.pathname]);
 
-  // Check if admin was previously unlocked
   useEffect(() => {
-    const wasUnlocked = localStorage.getItem('adminUnlocked') === 'true';
-    setAdminUnlocked(wasUnlocked);
-  }, []);
+    if (isLoaded && !isSignedIn) {
+      localStorage.removeItem('adminPassword');
+      localStorage.removeItem('adminUnlocked');
+      setAdminUnlocked(false);
+      setSelectedConsumer(null);
+      setSessionId(null);
+      setConsumers([]);
+    }
+  }, [isLoaded, isSignedIn]);
 
   // Handle browser back button when on admin page
   useEffect(() => {
@@ -63,14 +105,15 @@ function App() {
 
   const loadConsumers = async () => {
     setLoading(true);
+    setProfileUnavailable(false);
     try {
-      const response = await axios.get(`${import.meta.env.VITE_API_URL}/api/consumers`);
+      const response = await axios.get(`${API_BASE_URL}/api/consumers`);
       setConsumers(response.data);
 
       // Auto-match or create consumer based on Clerk email
       if (user?.primaryEmailAddress?.emailAddress) {
         let matchedConsumer = response.data.find(
-          c => c.email === user.primaryEmailAddress.emailAddress
+          c => c.email?.toLowerCase() === user.primaryEmailAddress.emailAddress.toLowerCase()
         );
 
         // If no consumer exists with this email, create one
@@ -80,7 +123,7 @@ function App() {
           
           // Reload consumers to get the new one
           if (matchedConsumer) {
-            const updatedResponse = await axios.get(`${import.meta.env.VITE_API_URL}/api/consumers`);
+            const updatedResponse = await axios.get(`${API_BASE_URL}/api/consumers`);
             setConsumers(updatedResponse.data);
           }
         }
@@ -88,6 +131,18 @@ function App() {
         // Auto-select the matched consumer
         if (matchedConsumer) {
           setSelectedConsumer(matchedConsumer);
+          if (location.pathname === '/chat') {
+            const saved = sessionStorage.getItem(sessionKey);
+            if (saved && saved !== sessionId) {
+              try {
+                await axios.get(`${API_BASE_URL}/api/conversation/${saved}/history`);
+                setSessionId(saved);
+              } catch (error) {
+                if (error.response?.status !== 404) throw error;
+                sessionStorage.removeItem(sessionKey);
+              }
+            }
+          }
           console.log('Auto-selected consumer:', matchedConsumer);
         }
       }
@@ -95,6 +150,7 @@ function App() {
       setLoading(false);
     } catch (error) {
       console.error('Error loading consumers:', error);
+      setProfileUnavailable(true);
       setLoading(false);
     }
   };
@@ -112,21 +168,26 @@ function App() {
       return response.data;
     } catch (error) {
       console.error('Error creating consumer:', error);
-      return null;
+      throw error;
     }
   };
 
   const handleConsumerSelect = async (consumer) => {
+    if (startingSession.current) return;
+    startingSession.current = true;
     setSelectedConsumer(consumer);
 
     try {
       const response = await axios.post(`${API_BASE_URL}/api/conversation/start`, {
         consumerId: consumer.id
       });
+      sessionStorage.setItem(sessionKey, response.data.sessionId);
       setSessionId(response.data.sessionId);
       navigate('/chat');
     } catch (error) {
       console.error('Error starting session:', error);
+    } finally {
+      startingSession.current = false;
     }
   };
 
@@ -144,7 +205,8 @@ function App() {
     }
   };
 
-  const handlePasswordSubmit = (password) => {
+  const handlePasswordSubmit = async (password) => {
+    await axios.get(`${API_BASE_URL}/api/admin/inventory`, { headers: { 'x-admin-password': password } });
     localStorage.setItem('adminPassword', password);
     localStorage.setItem('adminUnlocked', 'true');
     setAdminUnlocked(true);
@@ -169,7 +231,7 @@ function App() {
   }
 
   // Show loading while Clerk is initializing
-  if (!isLoaded || loading) {
+  if (!isLoaded || !isSignedIn || loading) {
     return (
       <div className="loading-container">
         <div className="loading-spinner"></div>
@@ -179,6 +241,9 @@ function App() {
   }
 
   const currentPath = location.pathname;
+  if (profileUnavailable && !selectedConsumer && ['/app','/chat'].includes(currentPath)) {
+    return <div className="loading-container"><button onClick={loadConsumers}>Reconnect to your pharmacy profile</button></div>;
+  }
 
   // Check if we're on a payment-related page
   const isPaymentPage = currentPath.startsWith('/payment');
@@ -293,7 +358,12 @@ function App() {
 
   <button
     className="sidebar-btn signout"
-    onClick={() => signOut({ redirectUrl: "/" })}
+    onClick={() => {
+      localStorage.removeItem('adminPassword');
+      localStorage.removeItem('adminUnlocked');
+      sessionStorage.removeItem(sessionKey);
+      signOut({ redirectUrl: "/" });
+    }}
   >
     🚪 Sign Out
   </button>
@@ -335,10 +405,10 @@ function App() {
 
           <Route
             path="/admin"
-            element={<AdminDashboard apiBaseUrl={API_BASE_URL} />}
+            element={adminUnlocked ? <AdminDashboard apiBaseUrl={API_BASE_URL} /> : <Navigate to="/app" replace />}
           />
 
-          <Route path="/inventory" element={<InventoryPage apiBaseUrl={API_BASE_URL} />} />
+          <Route path="/inventory" element={adminUnlocked ? <InventoryPage apiBaseUrl={API_BASE_URL} /> : <Navigate to="/app" replace />} />
 
           {/* NEW: Payment Routes */}
           <Route

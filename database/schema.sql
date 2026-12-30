@@ -36,6 +36,8 @@ CREATE TABLE orders (
     status VARCHAR(50) NOT NULL, -- pending, confirmed, fulfilled, cancelled
     total_amount DECIMAL(10, 2),
     prescription_url TEXT,
+    payment_status VARCHAR(50) DEFAULT 'pending',
+    stripe_payment_intent_id TEXT UNIQUE,
     fulfillment_webhook_sent BOOLEAN DEFAULT false,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP

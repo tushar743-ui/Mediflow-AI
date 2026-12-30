@@ -1,117 +1,100 @@
-import { Langfuse } from 'langfuse';
-import dotenv from 'dotenv';
+import { ROOT_CONTEXT, trace } from '@opentelemetry/api';
+import { BasicTracerProvider } from '@opentelemetry/sdk-trace-base';
+import { LangfuseSpanProcessor } from '@langfuse/otel';
+import 'dotenv/config';
 
-dotenv.config();
+const processors = [];
+if (process.env.LANGFUSE_PUBLIC_KEY && process.env.LANGFUSE_SECRET_KEY) {
+  processors.push(new LangfuseSpanProcessor({
+    publicKey: process.env.LANGFUSE_PUBLIC_KEY,
+    secretKey: process.env.LANGFUSE_SECRET_KEY,
+    baseUrl: process.env.LANGFUSE_HOST || process.env.LANGFUSE_BASE_URL || 'https://cloud.langfuse.com',
+    shouldExportSpan: ({ otelSpan }) => otelSpan.instrumentationScope.name === 'pharmacy-ai',
+  }));
+}
 
-// Initialize Langfuse for agent observability
-export const langfuse = new Langfuse({
-  secretKey: process.env.LANGFUSE_SECRET_KEY,
-  publicKey: process.env.LANGFUSE_PUBLIC_KEY,
-  baseUrl: process.env.LANGFUSE_HOST || process.env.LANGFUSE_BASE_URL || 'https://cloud.langfuse.com',
-  flushAt: 1, // Flush immediately for development
-  flushInterval: 1000,
-});
+export const langfuse = new BasicTracerProvider({ spanProcessors: processors });
+const telemetry = langfuse.getTracer('pharmacy-ai');
 
-// Trace wrapper for agent actions
+function setData(span, field, value) {
+  if (value !== undefined) span.setAttribute(field, typeof value === 'string' ? value : JSON.stringify(value));
+}
+
+function setMetadata(span, metadata) {
+  for (const [key, value] of Object.entries(metadata)) {
+    setData(span, 'langfuse.observation.metadata.' + key, value);
+  }
+}
+
 export class AgentTracer {
   constructor(sessionId, agentType) {
     this.sessionId = sessionId;
     this.agentType = agentType;
-    this.trace = null;
   }
 
   startTrace(name, metadata = {}) {
-    this.trace = langfuse.trace({
-      name,
-      sessionId: this.sessionId,
-      metadata: {
-        agentType: this.agentType,
-        ...metadata
-      }
-    });
-    return this.trace;
+    this.name = name;
+    this.root = telemetry.startSpan(name, { attributes: this.attributes('agent') }, ROOT_CONTEXT);
+    setMetadata(this.root, metadata);
+    return { id: this.root.spanContext().traceId };
   }
 
-  addSpan(name, input, metadata = {}) {
-    if (!this.trace) {
-      throw new Error('Trace not started. Call startTrace() first.');
-    }
-    
-    return this.trace.span({
-      name,
-      input,
-      metadata: {
-        agentType: this.agentType,
-        ...metadata
-      }
-    });
+  attributes(type) {
+    return {
+      'session.id': this.sessionId,
+      'langfuse.trace.name': this.name,
+      'langfuse.observation.type': type,
+      'langfuse.observation.metadata.agentType': this.agentType,
+    };
   }
 
-  addGeneration(name, input, model, metadata = {}) {
-    if (!this.trace) {
-      throw new Error('Trace not started. Call startTrace() first.');
-    }
-
-    return this.trace.generation({
-      name,
-      input,
-      model,
-      metadata: {
-        agentType: this.agentType,
-        ...metadata
-      }
-    });
+  observation(name, type, input, metadata = {}, model) {
+    if (!this.root) throw new Error('Start the trace before recording observations');
+    const span = telemetry.startSpan(name, { attributes: this.attributes(type) }, trace.setSpan(ROOT_CONTEXT, this.root));
+    setData(span, 'langfuse.observation.input', input);
+    setData(span, 'langfuse.observation.model.name', model);
+    setMetadata(span, metadata);
+    return {
+      end: ({ output } = {}) => {
+        setData(span, 'langfuse.observation.output', output);
+        span.end();
+      },
+    };
   }
 
-  logDecision(decision, reasoning, metadata = {}) {
-    if (!this.trace) {
-      throw new Error('Trace not started. Call startTrace() first.');
-    }
-
-    this.trace.event({
-      name: 'agent_decision',
-      input: { decision, reasoning },
-      metadata: {
-        agentType: this.agentType,
-        ...metadata
-      }
-    });
+  addSpan(name, input, metadata) {
+    return this.observation(name, 'span', input, metadata);
   }
 
-  logToolCall(toolName, input, output, metadata = {}) {
-    if (!this.trace) {
-      throw new Error('Trace not started. Call startTrace() first.');
-    }
+  addGeneration(name, input, model, metadata) {
+    return this.observation(name, 'generation', input, metadata, model);
+  }
 
-    this.trace.event({
-      name: 'tool_call',
-      input: { toolName, input, output },
-      metadata: {
-        agentType: this.agentType,
-        ...metadata
-      }
-    });
+  logDecision(decision, reasoning, metadata) {
+    this.observation('agent_decision', 'event', { decision, reasoning }, metadata).end();
+  }
+
+  logToolCall(toolName, input, output, metadata) {
+    this.observation('tool_call', 'tool', { toolName, input }, metadata).end({ output });
   }
 
   async end(output, metadata = {}) {
-    if (this.trace) {
-      this.trace.update({
-        output,
-        metadata: {
-          agentType: this.agentType,
-          ...metadata
-        }
-      });
+    if (!this.root) return;
+    setData(this.root, 'langfuse.observation.output', output);
+    setMetadata(this.root, metadata);
+    this.root.end();
+    this.root = null;
+    try {
+      await langfuse.forceFlush();
+    } catch (error) {
+      console.warn('Trace export delayed:', error.message);
     }
-    await langfuse.flushAsync();
   }
 }
 
-// Helper to create traced agent execution
 export async function traceAgentExecution(sessionId, agentType, actionName, execution) {
   const tracer = new AgentTracer(sessionId, agentType);
   tracer.startTrace(actionName);
-
   try {
     const result = await execution(tracer);
     await tracer.end(result);

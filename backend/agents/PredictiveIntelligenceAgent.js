@@ -1,7 +1,7 @@
 
 import { ChatGroq } from "@langchain/groq";
 import { AgentTracer } from '../config/langfuse.js';
-import { query } from '../config/database.js';
+import { query, withTransaction } from '../config/database.js';
 import { differenceInDays, addDays, parseISO } from 'date-fns';
 
 
@@ -13,7 +13,7 @@ import { differenceInDays, addDays, parseISO } from 'date-fns';
 export class PredictiveIntelligenceAgent {
 constructor() {
   this.model = new ChatGroq({
-    model: 'qwen/qwen3.8-27b',
+    model: process.env.LLM_MODEL || 'qwen/qwen3.8-27b',
     temperature: 0.3,
     apiKey: process.env.GROQ_API_KEY, // Free at console.groq.com
   });
@@ -56,15 +56,15 @@ constructor() {
       console.log(`Generated ${predictions.length} refill predictions`);
 
       // Create proactive alerts for predictions
-      await this.createProactiveAlerts(predictions, tracer);
+      const created = await this.createProactiveAlerts(predictions, tracer);
 
       await tracer.end({ 
         totalConsumers: consumers.length,
-        totalPredictions: predictions.length,
-        predictions 
+        totalPredictions: created.length,
+        predictions: created
       });
 
-      return predictions;
+      return created;
 
     } catch (error) {
       console.error('Error in predictive analysis:', error);
@@ -205,6 +205,9 @@ constructor() {
       medicineId: mostRecent.medicine_id,
       medicineName: mostRecent.medicine_name,
       expectedDepletionDate,
+      lastOrderDate: mostRecent.order_date,
+      lastQuantity: mostRecent.quantity,
+      dosageFrequency: mostRecent.dosage_frequency,
       daysUntilDepletion,
       recommendedQuantity: Math.ceil(averageQuantity),
       confidence: this.calculateConfidence(orders.length, daysBetweenOrders),
@@ -212,20 +215,6 @@ constructor() {
       alertMessage: shouldAlert.message,
       alertUrgency: shouldAlert.urgency
     };
-
-    // Log to database
-    await query(`
-      INSERT INTO consumption_history 
-      (consumer_id, medicine_id, purchase_date, quantity, dosage_frequency, expected_depletion_date)
-      VALUES ($1, $2, $3, $4, $5, $6)
-    `, [
-      consumerId,
-      mostRecent.medicine_id,
-      mostRecent.order_date,
-      mostRecent.quantity,
-      mostRecent.dosage_frequency,
-      expectedDepletionDate
-    ]);
 
     tracer.logDecision(
       'Refill Prediction',
@@ -315,30 +304,29 @@ Return JSON:
    * Create proactive alerts in the database
    */
   async createProactiveAlerts(predictions, tracer) {
+    const created = [];
     for (const prediction of predictions) {
-      try {
-        await query(`
-          INSERT INTO proactive_alerts 
-          (consumer_id, medicine_id, alert_type, alert_message, triggered_at)
-          VALUES ($1, $2, $3, $4, NOW())
-          ON CONFLICT DO NOTHING
-        `, [
-          prediction.consumerId,
-          prediction.medicineId,
-          'refill_reminder',
-          prediction.alertMessage
-        ]);
-
-        tracer.logToolCall(
-          'create_alert',
-          { consumerId: prediction.consumerId, medicine: prediction.medicineName },
-          { success: true }
-        );
-
-      } catch (error) {
-        console.error('Error creating proactive alert:', error);
+      const { consumerId, medicineId, lastOrderDate } = prediction;
+      const inserted = await withTransaction(async (execute) => {
+        await execute('SELECT pg_advisory_xact_lock($1::int, $2::int)', [consumerId, medicineId]);
+        const previous = await execute(`SELECT 1 FROM proactive_alerts
+          WHERE consumer_id = $1 AND medicine_id = $2 AND alert_type = 'refill_reminder'
+          AND triggered_at >= $3 LIMIT 1`, [consumerId, medicineId, lastOrderDate]);
+        if (previous.rowCount) return false;
+        await execute(`INSERT INTO proactive_alerts (consumer_id, medicine_id, alert_type, alert_message)
+          VALUES ($1, $2, 'refill_reminder', $3)`, [consumerId, medicineId, prediction.alertMessage]);
+        await execute(`INSERT INTO consumption_history
+          (consumer_id, medicine_id, purchase_date, quantity, dosage_frequency, expected_depletion_date)
+          VALUES ($1, $2, $3, $4, $5, $6)`,
+          [consumerId, medicineId, lastOrderDate, prediction.lastQuantity, prediction.dosageFrequency, prediction.expectedDepletionDate]);
+        return true;
+      });
+      if (inserted) {
+        created.push(prediction);
+        tracer.logToolCall('create_alert', { consumerId, medicineId }, { alertCreated: true });
       }
     }
+    return created;
   }
 
   /**
